@@ -75,6 +75,8 @@ services:
         NEXT_PUBLIC_ASSET_URL: ${NEXT_PUBLIC_ASSET_URL:-http://localhost:4003}
     ports:
       - "3000:3000"
+    environment:
+      INTERNAL_API_URL: http://api-gateway:4001
     depends_on:
       api-gateway:
         condition: service_healthy

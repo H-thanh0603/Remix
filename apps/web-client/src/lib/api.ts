@@ -148,18 +148,27 @@ export async function ensureAuthToken(forceRefresh = false): Promise<string> {
 }
 
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const isPrivateGet =
+    path.startsWith('/api/sessions') ||
+    path.startsWith('/api/auth/me') ||
+    path.startsWith('/api/economics');
+  const needsAuth = method !== 'GET' || isPrivateGet;
+
   let token = '';
-  try {
-    token = await ensureAuthToken();
-  } catch {
-    // Public GET routes still work without a token
+  if (needsAuth) {
+    try {
+      token = await ensureAuthToken();
+    } catch {
+      // Let request proceed and surface error if endpoint enforces auth
+    }
   }
 
   const doRequest = (bearer: string) =>
     fetch(`${API_URL}${path}`, {
       ...init,
       headers: {
-        'Content-Type': 'application/json',
+        ...(method !== 'GET' ? { 'Content-Type': 'application/json' } : {}),
         ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
         ...init?.headers,
       },

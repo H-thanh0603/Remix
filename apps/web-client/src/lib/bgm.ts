@@ -37,7 +37,7 @@ export class ProceduralBgmEngine {
     } else if (lower.includes('space') || lower.includes('2150')) {
       this.startDeepSpaceDrone(ctx, master);
     } else if (lower.includes('fantasy') || lower.includes('dungeon')) {
-      this.startFantasyHarp(ctx, master);
+      this.startFantasyHarp();
     } else {
       this.startRainNoir(ctx, master);
     }
@@ -167,7 +167,7 @@ export class ProceduralBgmEngine {
     }, 3400);
   }
 
-  private startFantasyHarp(ctx: AudioContext, master: GainNode): void {
+  private startFantasyHarp(): void {
     const scale = [293.66, 329.63, 392.0, 440.0, 523.25, 587.33, 440.0, 392.0];
     let idx = 0;
     const pluck = () => {
