@@ -309,6 +309,53 @@ export class GatewayRepository {
     return { world, commit };
   }
 
+  /**
+   * Commits an in-place revision for the owner of a world (Chat-to-Edit Live Publish).
+   * Preserves immutable Git-for-Worlds commit history by chaining parentHash -> previous commitHash.
+   */
+  updateWorldRevision(params: {
+    worldId: string;
+    dsl: VerseWorldDSL;
+    authorId: string;
+    authorName: string;
+    message: string;
+  }): { world: WorldRecord; commit: WorldCommit } {
+    const existing = this.getWorld(params.worldId);
+    if (!existing) throw new Error(`World '${params.worldId}' not found`);
+    if (existing.authorId !== params.authorId) {
+      throw new Error('Forbidden: only the world author can commit in-place revisions');
+    }
+
+    const commit = this.remixGraph.commitWorld({
+      dsl: params.dsl,
+      authorId: params.authorId,
+      authorName: params.authorName,
+      message: params.message,
+      parentHash: existing.commitHash,
+    });
+
+    this.db
+      .prepare(
+        `UPDATE worlds
+         SET title = ?, subtitle = ?, description = ?, style = ?, genre = ?,
+             commit_hash = ?, tags_json = ?, dsl_json = ?
+         WHERE id = ?`
+      )
+      .run(
+        params.dsl.world.title,
+        params.dsl.world.subtitle,
+        params.dsl.world.description,
+        params.dsl.world.style,
+        params.dsl.world.genre,
+        commit.hash,
+        JSON.stringify(params.dsl.world.tags),
+        JSON.stringify(params.dsl),
+        params.worldId
+      );
+
+    return { world: this.getWorld(params.worldId)!, commit };
+  }
+
   private mapWorldRow(row: Record<string, unknown>): WorldRecord {
     return {
       id: String(row.id),

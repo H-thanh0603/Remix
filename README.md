@@ -7,7 +7,7 @@ Nền tảng mạng xã hội thế giới tương tác **AI-Native Playable Med
 ```text
 verseloom/
 ├── apps/
-│   ├── web-client/          # Next.js 15 + PixiJS v8 Runtime, TikTok Vertical Feed, Creator Studio, Economics UI
+│   ├── web-client/          # Next.js 15 + PixiJS v8 (2D/2.5D Iso, Pixel Sprites, WebAudio BGM, Live Chat-to-Edit, DAG & Diff)
 │   └── api-gateway/         # Fastify TypeScript API Gateway (Feed, Compiler, Neuro-Symbolic Sessions, Billing/Tips)
 ├── packages/
 │   ├── verse-dsl/           # [Core IP #1] VerseDSL v0.1/v0.2 Schema, Zero-Eval AST, Static Validator, Intent Compiler

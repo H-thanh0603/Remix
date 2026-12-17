@@ -13,8 +13,10 @@ import {
   SessionCreateResponse,
   WorldSnapshot,
 } from '@/lib/api';
-import { PixiWorldCanvas, RemotePeer } from '@/components/PixiWorldCanvas';
+import { CanvasViewMode, PixiWorldCanvas, RemotePeer } from '@/components/PixiWorldCanvas';
+import { AttributionTree } from '@/components/AttributionTree';
 import { ModalDialog } from '@/components/ModalDialog';
+import { ProceduralBgmEngine } from '@/lib/bgm';
 
 interface ChatMessage {
   role: 'player' | 'npc' | 'system';
@@ -46,12 +48,22 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
   const [error, setError] = useState<string | null>(null);
 
   // Selected NPC & Right Panel Tabs
-  const [activeTab, setActiveTab] = useState<'dialogue' | 'memory' | 'multiplayer' | 'graph'>('dialogue');
+  const [activeTab, setActiveTab] = useState<'dialogue' | 'memory' | 'edit' | 'multiplayer' | 'graph'>('dialogue');
   const [selectedNpcId, setSelectedNpcId] = useState<string | null>(null);
   const [chatByNpc, setChatByNpc] = useState<Record<string, ChatMessage[]>>({});
   const [chatInput, setChatInput] = useState('');
   const [sendingChat, setSendingChat] = useState(false);
   const [toast, setToast] = useState<string>('');
+
+  // 2D / 2.5D Isometric View & Procedural WebAudio BGM
+  const [viewMode, setViewMode] = useState<CanvasViewMode>('2d');
+  const [bgmOn, setBgmOn] = useState(false);
+  const bgmRef = useRef<ProceduralBgmEngine | null>(null);
+
+  // Live Chat-to-Edit state
+  const [editInput, setEditInput] = useState('');
+  const [editBusy, setEditBusy] = useState(false);
+  const [editHistory, setEditHistory] = useState<Array<{ instruction: string; changes: string[]; commitHash: string; mode: string }>>([]);
 
   // NPC Memory Inspector
   const [npcMemories, setNpcMemories] = useState<MemoryItem[]>([]);
@@ -98,6 +110,7 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
         setSnapshot(sess.snapshot);
         setGraph(sess.attributionGraph);
         setYamlText(detail.yaml);
+        setViewMode(sess.world.world.renderMode === '2.5d_iso' ? '2.5d' : '2d');
         if (sess.world.npcs[0]) {
           setSelectedNpcId(sess.world.npcs[0].id);
         }
@@ -112,6 +125,22 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
       cancelled = true;
     };
   }, [worldId]);
+
+  // Cleanup WebAudio BGM on unmount or mood change
+  useEffect(() => {
+    return () => {
+      bgmRef.current?.stop();
+    };
+  }, []);
+
+  useEffect(() => {
+    if (bgmOn && world) {
+      if (!bgmRef.current) bgmRef.current = new ProceduralBgmEngine();
+      bgmRef.current.start(world.assetManifest.bgmMood || 'noir_rain');
+    } else {
+      bgmRef.current?.stop();
+    }
+  }, [bgmOn, world?.assetManifest.bgmMood]);
 
   // 2. Connect to Multiplayer Room WebSocket (2-8 players)
   useEffect(() => {
@@ -432,6 +461,55 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
     }
   }
 
+  async function handleLiveEditSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!world || !editInput.trim()) return;
+    const instruction = editInput.trim();
+    setEditBusy(true);
+    try {
+      const res = await apiFetch<{
+        mode: 'in_place_revision' | 'forked_revision';
+        world: { id: string; dsl: VerseWorldDSL };
+        commit: { hash: string };
+        appliedChanges: string[];
+        attributionGraph: AttributionGraph | null;
+        yaml: string;
+      }>(`/api/worlds/${world.world.id}/edit`, {
+        method: 'POST',
+        body: JSON.stringify({ instruction }),
+      });
+
+      setEditInput('');
+      setEditHistory((prev) => [
+        { instruction, changes: res.appliedChanges, commitHash: res.commit.hash, mode: res.mode },
+        ...prev,
+      ]);
+
+      if (res.mode === 'forked_revision') {
+        showToast(`Đã tạo nhánh Live Edit mới (${res.commit.hash}) — đang chuyển sang thế giới của bạn!`);
+        router.push(`/play/${res.world.id}`);
+        return;
+      }
+
+      // In-place revision: hot-reload DSL, start synced session, update canvas/YAML/DAG!
+      setWorld(res.world.dsl);
+      setYamlText(res.yaml);
+      setGraph(res.attributionGraph);
+      if (res.world.dsl.world.renderMode === '2.5d_iso') setViewMode('2.5d');
+      const freshSess = await apiFetch<SessionCreateResponse>('/api/sessions', {
+        method: 'POST',
+        body: JSON.stringify({ worldId: res.world.id }),
+      });
+      setSessionId(freshSess.sessionId);
+      setSnapshot(freshSess.snapshot);
+      showToast(`Đã áp dụng & commit ${res.commit.hash}: ${res.appliedChanges.join(' • ')}`);
+    } catch (err) {
+      showToast(`Lỗi Live Edit: ${(err as Error).message}`);
+    } finally {
+      setEditBusy(false);
+    }
+  }
+
   function handleSendMpChat(e: React.FormEvent) {
     e.preventDefault();
     if (!mpChatInput.trim() || wsRef.current?.readyState !== WebSocket.OPEN) return;
@@ -485,6 +563,20 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
             </div>
 
             <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
+              <button
+                type="button"
+                className={`btn btn-sm ${viewMode === '2.5d' ? 'btn-primary' : ''}`}
+                onClick={() => setViewMode((m) => (m === '2d' ? '2.5d' : '2d'))}
+              >
+                {viewMode === '2.5d' ? '🧊 2.5D Iso' : '🗺 2D Top-Down'}
+              </button>
+              <button
+                type="button"
+                className={`btn btn-sm ${bgmOn ? 'btn-gold' : ''}`}
+                onClick={() => setBgmOn((v) => !v)}
+              >
+                {bgmOn ? '🔊 BGM: Bật' : '🔇 BGM: Tắt'}
+              </button>
               {world.world.isAccusationGame && snapshot.status === 'playing' && (
                 <button type="button" className="btn btn-danger btn-sm" onClick={() => setAccuseOpen(true)}>
                   ⚖ Kết Tội (Accuse)
@@ -538,13 +630,14 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
           )}
         </div>
 
-        {/* PixiJS Hardware-Accelerated 2D Map */}
+        {/* PixiJS Hardware-Accelerated 2D / 2.5D Iso Map */}
         <div className="canvas-shell">
           <PixiWorldCanvas
             world={world}
             snapshot={snapshot}
             selectedNpcId={selectedNpcDef?.id ?? null}
             remotePeers={remotePeers}
+            viewMode={viewMode}
             onSelectNpc={(nid) => {
               setSelectedNpcId(nid);
               setActiveTab('dialogue');
@@ -683,10 +776,11 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
         <div style={{ display: 'flex', gap: 6, borderBottom: '1px solid var(--border)', paddingBottom: 10, flexWrap: 'wrap' }}>
           {(
             [
-              ['dialogue', '💬 Đối thoại NPC'],
-              ['memory', '🧠 Trí nhớ NPC'],
+              ['dialogue', '💬 Đối thoại'],
+              ['memory', '🧠 Trí nhớ'],
+              ['edit', '✨ Sửa Chat'],
               ['multiplayer', `👥 Phòng (${remotePeers.length + 1})`],
-              ['graph', '⑂ Git & DSL'],
+              ['graph', '⑂ Git & Diff'],
             ] as const
           ).map(([key, label]) => (
             <button
@@ -874,6 +968,65 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
           </div>
         )}
 
+        {/* TAB 2.5: Live Chat-to-Edit World */}
+        {activeTab === 'edit' && (
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
+            <div style={{ fontSize: '0.82rem', color: 'var(--muted)', lineHeight: 1.5 }}>
+              <strong>Chat-to-Edit Live:</strong> gõ yêu cầu chỉnh sửa bằng ngôn ngữ tự nhiên → chạy{' '}
+              <code className="mono">Static Validator</code> → commit trực tiếp trên Git-for-Worlds (tự tạo nhánh
+              Remix nếu là thế giới của tác giả khác).
+            </div>
+
+            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+              {[
+                'Đổi thời gian thành 15 phút',
+                'Thêm NPC Thám Tử Phong',
+                'Thêm vật phẩm Chìa Khóa Vàng',
+                'Đổi phong cách sang Cyberpunk',
+                'Bật chế độ 2.5D Isometric',
+              ].map((preset) => (
+                <button
+                  key={preset}
+                  type="button"
+                  className="btn btn-sm"
+                  style={{ fontSize: '0.74rem' }}
+                  onClick={() => setEditInput(preset)}
+                >
+                  + {preset}
+                </button>
+              ))}
+            </div>
+
+            <form onSubmit={handleLiveEditSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+              <textarea
+                className="textarea"
+                rows={3}
+                placeholder="Ví dụ: Thêm NPC Thám Tử Phong, đổi thời gian thành 15 phút, bật chế độ 2.5D..."
+                value={editInput}
+                onChange={(e) => setEditInput(e.target.value)}
+                required
+              />
+              <button type="submit" className="btn btn-primary" disabled={editBusy}>
+                {editBusy ? 'Đang biên dịch & kiểm chứng DSL...' : '✨ Áp Dụng & Commit Phiên Bản Mới'}
+              </button>
+            </form>
+
+            {editHistory.length > 0 && (
+              <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 200, overflowY: 'auto' }}>
+                {editHistory.map((item, idx) => (
+                  <div key={idx} style={{ padding: 9, borderRadius: 9, background: '#0b0f1b', fontSize: '0.78rem' }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4 }}>
+                      <strong>{item.instruction}</strong>
+                      <span className="badge badge-gold mono">{item.commitHash}</span>
+                    </div>
+                    <div style={{ color: 'var(--success)' }}>{item.changes.join(' • ')}</div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+
         {/* TAB 3: Real-time Multiplayer & Voice Room */}
         {activeTab === 'multiplayer' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
@@ -974,33 +1127,11 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
           </div>
         )}
 
-        {/* TAB 4: Git-for-Worlds Attribution Graph & VerseDSL YAML */}
+        {/* TAB 4: Interactive Git-for-Worlds Attribution DAG, CAS Diff & VerseDSL YAML */}
         {activeTab === 'graph' && (
           <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
             {graph && (
-              <div style={{ padding: 10, borderRadius: 10, background: '#0b0f1b', fontSize: '0.8rem' }}>
-                <div style={{ fontWeight: 700, marginBottom: 6 }}>
-                  Cây Phả Hệ (Attribution Graph • CAS Diff Savings: {graph.commit.storageSavingsPct}%)
-                </div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-                  {graph.lineage.map((c, idx) => (
-                    <div key={c.hash} style={{ paddingLeft: idx * 12 }}>
-                      <span className="mono" style={{ color: 'var(--gold)' }}>
-                        {idx > 0 ? '↳ ' : '● '}
-                        {c.hash}
-                      </span>{' '}
-                      <strong>{c.title}</strong> — <span style={{ color: 'var(--muted)' }}>{c.authorName}</span>
-                    </div>
-                  ))}
-                </div>
-                <hr style={{ borderColor: 'var(--border)', margin: '10px 0' }} />
-                <div style={{ fontWeight: 600, marginBottom: 4 }}>Chia doanh thu tự động (mẫu Tip $10):</div>
-                {graph.revenueSplitSample10Usd.map((s, idx) => (
-                  <div key={idx} style={{ color: 'var(--muted)' }}>
-                    • {s.recipientName} ({s.role}): <strong>{s.sharePct}%</strong> = ${s.amountUsd}
-                  </div>
-                ))}
-              </div>
+              <AttributionTree worldId={world.world.id} commitHash={graph.commit.hash} graph={graph} />
             )}
 
             <pre
@@ -1011,7 +1142,7 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
                 borderRadius: 10,
                 padding: 10,
                 fontSize: '0.72rem',
-                maxHeight: 280,
+                maxHeight: 240,
                 overflow: 'auto',
                 color: '#cbd5e1',
               }}

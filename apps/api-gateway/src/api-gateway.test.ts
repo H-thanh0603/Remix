@@ -203,5 +203,34 @@ describe('VerseLoom API Gateway — Auth, Quota, SQLite Persistence & End-to-End
     expect(splits.find((s: { role: string }) => s.role === 'remixer').amountUsd).toBe(7);
     expect(splits.find((s: { role: string }) => s.role === 'original_creator').amountUsd).toBe(1);
     expect(splits.find((s: { role: string }) => s.role === 'platform').amountUsd).toBe(2);
+
+    // Owner Live Chat-to-Edit commits in-place revision + /diff exposes CAS JSON DiffOps
+    const ownerEdit = await app.inject({
+      method: 'POST',
+      url: `/api/worlds/${createdWorld.id}/edit`,
+      headers: alice.headers,
+      payload: { instruction: 'Đổi thời gian thành 18 phút, thêm NPC Thám Tử Minh' },
+    });
+    expect(ownerEdit.statusCode).toBe(200);
+    expect(ownerEdit.json().mode).toBe('in_place_revision');
+    expect(ownerEdit.json().world.dsl.world.timeLimitMinutes).toBe(18);
+
+    const diffRes = await app.inject({
+      method: 'GET',
+      url: `/api/worlds/${createdWorld.id}/diff`,
+    });
+    expect(diffRes.statusCode).toBe(200);
+    expect(diffRes.json().ops.length).toBeGreaterThan(0);
+
+    // Non-owner Live Chat-to-Edit safely auto-forks instead of mutating owner's world (0 IDOR)
+    const nonOwnerEdit = await app.inject({
+      method: 'POST',
+      url: `/api/worlds/${createdWorld.id}/edit`,
+      headers: bob.headers,
+      payload: { instruction: 'Đổi phong cách sang cyberpunk' },
+    });
+    expect(nonOwnerEdit.statusCode).toBe(201);
+    expect(nonOwnerEdit.json().mode).toBe('forked_revision');
+    expect(nonOwnerEdit.json().world.id).not.toBe(createdWorld.id);
   });
 });

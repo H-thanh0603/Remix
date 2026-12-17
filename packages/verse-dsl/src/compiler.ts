@@ -529,3 +529,224 @@ export function compileRemixDSL(options: RemixOptions): CompileResult {
     compileTimeMs: Date.now() - start,
   };
 }
+
+export interface WorldEditOptions {
+  baseWorld: VerseWorldDSL;
+  instruction: string;
+  llmComplete?: (systemPrompt: string, userPrompt: string) => Promise<string>;
+}
+
+export interface WorldEditResult {
+  world: VerseWorldDSL;
+  validation: ValidationResult;
+  appliedChanges: string[];
+  compileTimeMs: number;
+}
+
+function findFreeReachableTile(world: VerseWorldDSL): { x: number; y: number } {
+  const occupied = new Set<string>([
+    `${world.world.spawn.x},${world.world.spawn.y}`,
+    ...world.npcs.map((n) => `${n.position.x},${n.position.y}`),
+    ...world.world.map.props.map((p) => `${p.position.x},${p.position.y}`),
+    ...world.world.map.doors.map((d) => `${d.position.x},${d.position.y}`),
+    ...world.items.filter((i) => i.position).map((i) => `${i.position!.x},${i.position!.y}`),
+  ]);
+
+  const grid = world.world.map.grid;
+  const visited = new Set<string>([`${world.world.spawn.x},${world.world.spawn.y}`]);
+  const queue: Array<[number, number]> = [[world.world.spawn.x, world.world.spawn.y]];
+  const dirs = [[1, 0], [-1, 0], [0, 1], [0, -1]];
+  let candidate = { x: world.world.spawn.x, y: world.world.spawn.y };
+
+  while (queue.length > 0) {
+    const [cx, cy] = queue.shift()!;
+    const key = `${cx},${cy}`;
+    if (!occupied.has(key) && Math.abs(cx - world.world.spawn.x) + Math.abs(cy - world.world.spawn.y) >= 2) {
+      return { x: cx, y: cy };
+    }
+    if (!occupied.has(key)) candidate = { x: cx, y: cy };
+    for (const [dx, dy] of dirs) {
+      const nx = cx + dx;
+      const ny = cy + dy;
+      const nkey = `${nx},${ny}`;
+      if (visited.has(nkey)) continue;
+      if (ny < 0 || ny >= grid.length || nx < 0 || nx >= grid[ny].length) continue;
+      if (grid[ny][nx] === '#' || grid[ny][nx] === '~') continue;
+      visited.add(nkey);
+      queue.push([nx, ny]);
+    }
+  }
+  return candidate;
+}
+
+/**
+ * Live Chat-to-Edit Compiler (Architecture Section 6 Step 3):
+ * Allows creators to iteratively tweak an existing playable world via natural chat
+ * while guaranteeing 100% Static Validator soundness & reachability.
+ */
+export async function compileWorldEditDSL(options: WorldEditOptions): Promise<WorldEditResult> {
+  const start = Date.now();
+  const { baseWorld, instruction, llmComplete } = options;
+  const trimmed = instruction.trim();
+  const lower = trimmed.toLowerCase();
+
+  // Optional LLM path with strict static validator gate
+  if (llmComplete) {
+    try {
+      const raw = await llmComplete(
+        'You are the VerseLoom Live World Editor. Apply the user edit instruction to the provided VerseWorldDSL JSON and return ONLY valid JSON.',
+        `Instruction: ${trimmed}\nCurrent World JSON:\n${JSON.stringify(baseWorld)}`
+      );
+      const cleaned = raw.trim().replace(/^```json\s*/i, '').replace(/```$/, '');
+      const parsed = JSON.parse(cleaned);
+      const validation = validateVerseDSL(parsed);
+      if (validation.valid && validation.world) {
+        return {
+          world: validation.world,
+          validation,
+          appliedChanges: [`LLM applied edit: ${trimmed}`],
+          compileTimeMs: Date.now() - start,
+        };
+      }
+    } catch {
+      // Fall through cleanly to deterministic live editor
+    }
+  }
+
+  const next = cloneWorld(baseWorld);
+  const appliedChanges: string[] = [];
+
+  // 1. Time limit mutation (e.g. "đổi thời gian thành 15 phút" / "set time 45 min")
+  const timeMatch = lower.match(/(\d{1,3})\s*(phút|phut|min|minutes?)/);
+  if (timeMatch) {
+    const mins = Math.max(5, Math.min(180, Number(timeMatch[1])));
+    next.world.timeLimitMinutes = mins;
+    appliedChanges.push(`Đổi thời gian giới hạn thành ${mins} phút`);
+  }
+
+  // 2. Render mode toggle (2.5D / 2D)
+  if (/(2\.5d|isometric|iso)/.test(lower)) {
+    next.dslVersion = '0.2';
+    next.world.renderMode = '2.5d_iso';
+    appliedChanges.push('Bật chế độ 2.5D Isometric (VerseDSL v0.2)');
+  } else if (/(2d top|top-down)/.test(lower)) {
+    next.world.renderMode = '2d_topdown';
+    appliedChanges.push('Chuyển về chế độ 2D Top-Down');
+  }
+
+  // 3. Art style / palette mutation
+  const styleKeywords: Array<[RegExp, ArtStyle, string]> = [
+    [/(cyberpunk|neon|2099)/, 'pixel_art_cyberpunk', 'Pixel Art Cyberpunk'],
+    [/(đà lạt|dalat|1990|retro)/, 'retro_dalat_1990', 'Retro Đà Lạt 1990'],
+    [/(vũ trụ|space|starship|2150|sci-fi)/, 'scifi_2150', 'Sci-Fi 2150'],
+    [/(anime|phép thuật|fantasy)/, 'anime_fantasy', 'Anime Fantasy'],
+    [/(noir|màu nước|watercolor|trinh thám)/, 'watercolor_noir', 'Watercolor Noir'],
+    [/(hầm ngục|dungeon|rồng)/, 'pixel_dungeon', 'Pixel Dungeon'],
+  ];
+  for (const [rx, targetStyle, label] of styleKeywords) {
+    if (rx.test(lower) && next.world.style !== targetStyle) {
+      const palette = STYLE_PALETTES[targetStyle];
+      next.world.style = targetStyle;
+      next.world.map.ambientColor = palette.ambient;
+      next.world.map.floorColor = palette.floor;
+      next.world.map.wallColor = palette.wall;
+      next.world.map.accentColor = palette.accent;
+      next.assetManifest.bgmMood = palette.bgm;
+      next.assetManifest.spriteSheetStyle = targetStyle;
+      appliedChanges.push(`Đổi phong cách đồ họa & nhạc nền sang ${label}`);
+      break;
+    }
+  }
+
+  // 4. Rename world title (e.g. "đổi tên thành ..." or "rename to ...")
+  const renameMatch = trimmed.match(/(?:đổi tên(?: thành)?|rename(?: to)?)\s+["']?([^"'\n]{3,70})["']?/i);
+  if (renameMatch) {
+    next.world.title = renameMatch[1].trim();
+    appliedChanges.push(`Đổi tên thế giới thành "${next.world.title}"`);
+  }
+
+  // 5. Add a new NPC cleanly on a guaranteed reachable tile
+  const addNpcMatch = trimmed.match(/(?:thêm|add)\s+(?:1\s+)?(?:npc|nhân vật|thám tử|người)\s*([^,.\n]{2,42})?/i);
+  if (addNpcMatch) {
+    const rawName = (addNpcMatch[1] || 'Thám Tử Ẩn Danh').trim();
+    const pos = findFreeReachableTile(next);
+    const id = `npc_custom_${crypto.randomBytes(3).toString('hex')}`;
+    const clueId = `clue_${id}`;
+    next.clues.push({
+      id: clueId,
+      title: `Ghi chú mới từ ${rawName}`,
+      detail: `${rawName} tiết lộ manh mối bổ sung theo yêu cầu biên tập: "${trimmed.slice(0, 90)}"`,
+    });
+    next.npcs.push({
+      id,
+      name: rawName,
+      role: 'Nhân vật bổ sung (Live Edit)',
+      persona: `Nhân vật được tác giả thêm trực tiếp qua Chat-to-Edit: "${trimmed}"`,
+      secret: `Nắm giữ manh mối mới (${clueId}) hỗ trợ người chơi phá giải bí ẩn.`,
+      alibi: 'Vừa mới xuất hiện trong khu vực.',
+      isCulprit: false,
+      memory_scope: 'persistent_per_player',
+      position: pos,
+      hp: 100,
+      maxHp: 100,
+      alive: true,
+      spriteKey: 'npc_custom',
+      accentColor: '#f472b6',
+      startingTrust: 25,
+      clueId,
+      trustThresholdForClue: 15,
+      voiceProfile: { voiceId: 'kokoro_vn_neutral', pitch: 1.02, rate: 1.0, tone: 'curious' },
+      greeting: `Chào bạn, tôi là ${rawName}. Tác giả vừa đưa tôi tới đây — hãy hỏi tôi về manh mối mới!`,
+      keywords: ['manh mối', 'bí mật', rawName.toLowerCase()],
+    });
+    appliedChanges.push(`Thêm NPC "${rawName}" tại ô (${pos.x}, ${pos.y}) kèm manh mối mới`);
+  }
+
+  // 6. Add a new collectible item on a reachable tile
+  const addItemMatch = trimmed.match(/(?:thêm|add)\s+(?:1\s+)?(?:vật phẩm|đồ|item|chìa khóa)\s*([^,.\n]{2,40})?/i);
+  if (addItemMatch) {
+    const itemName = (addItemMatch[1] || 'Kỷ Vật Bí Ẩn').trim();
+    const pos = findFreeReachableTile(next);
+    const id = `item_custom_${crypto.randomBytes(3).toString('hex')}`;
+    next.items.push({
+      id,
+      name: itemName,
+      description: `Vật phẩm thêm qua Live Chat-to-Edit: ${trimmed}`,
+      position: pos,
+      icon: 'relic',
+      isClue: true,
+      clueText: `Bằng chứng từ ${itemName}.`,
+    });
+    appliedChanges.push(`Thêm vật phẩm "${itemName}" tại ô (${pos.x}, ${pos.y})`);
+  }
+
+  // 7. Difficulty / trust tuning
+  if (/(dễ hơn|tăng niềm tin|friendly|easier)/.test(lower)) {
+    next.npcs = next.npcs.map((n) => ({ ...n, startingTrust: Math.min(80, n.startingTrust + 15) }));
+    appliedChanges.push('Tăng niềm tin khởi điểm (+15) cho toàn bộ NPC');
+  } else if (/(khó hơn|nghi ngờ|harder|suspicious)/.test(lower)) {
+    next.npcs = next.npcs.map((n) => ({ ...n, startingTrust: Math.max(-40, n.startingTrust - 15) }));
+    appliedChanges.push('Giảm niềm tin khởi điểm (-15) để tăng độ khó thẩm vấn');
+  }
+
+  // 8. Always record narrative twist if no structural keyword matched
+  if (appliedChanges.length === 0) {
+    next.world.description = `${next.world.description}\n[Cập nhật cốt truyện]: ${trimmed}`;
+    next.world.subtitle = `${next.world.subtitle} • ${trimmed.slice(0, 40)}`;
+    appliedChanges.push(`Cập nhật bối cảnh & cốt truyện: "${trimmed}"`);
+  }
+
+  const validation = validateVerseDSL(next);
+  if (!validation.valid || !validation.world) {
+    throw new Error(
+      `Live edit failed Static Validator: ${validation.issues.map((i) => i.message).join('; ')}`
+    );
+  }
+
+  return {
+    world: validation.world,
+    validation,
+    appliedChanges,
+    compileTimeMs: Date.now() - start,
+  };
+}

@@ -8,6 +8,7 @@ import {
   parseVerseDSLFromYaml,
   compileIntentToDSL,
   compileRemixDSL,
+  compileWorldEditDSL,
   evaluateCondition,
   parseActionChain,
   parseTrigger,
@@ -91,5 +92,18 @@ describe('VerseDSL Core IP #1', () => {
     });
     expect(remix.validation.valid).toBe(true);
     expect(remix.world.world.style).toBe('scifi_2150');
+  });
+
+  it('applies live Chat-to-Edit mutations while keeping BFS reachability 100% valid', async () => {
+    const edited = await compileWorldEditDSL({
+      baseWorld: DALAT_CAFE_1990_PRESET,
+      instruction: 'Đổi thời gian thành 15 phút, thêm NPC Thám Tử Phong, bật chế độ 2.5D',
+    });
+    expect(edited.validation.valid).toBe(true);
+    expect(edited.world.world.timeLimitMinutes).toBe(15);
+    expect(edited.world.world.renderMode).toBe('2.5d_iso');
+    expect(edited.world.npcs.length).toBe(DALAT_CAFE_1990_PRESET.npcs.length + 1);
+    expect(edited.world.npcs.some((n) => n.name === 'Thám Tử Phong')).toBe(true);
+    expect(edited.appliedChanges.length).toBeGreaterThanOrEqual(3);
   });
 });

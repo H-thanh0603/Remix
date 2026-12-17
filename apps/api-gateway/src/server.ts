@@ -6,9 +6,11 @@ import {
   ArtStyleSchema,
   compileIntentToDSL,
   compileRemixDSL,
+  compileWorldEditDSL,
   serializeVerseDSLToYaml,
   WorldGenreSchema,
 } from '@verseloom/verse-dsl';
+import type { DiffOp } from '@verseloom/remix-graph';
 import { WorldMemoryManager } from '@verseloom/npc-memory';
 import {
   createCompilerTextCompleter,
@@ -394,6 +396,102 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
       graph: repo.remixGraph.getAttributionGraph(world.commitHash),
       casStats: repo.remixGraph.getCasStats(),
     };
+  });
+
+  // Compact JSON Diff Viewer endpoint (reads immutable CAS diff_patch blob)
+  app.get('/api/worlds/:id/diff', async (req, reply) => {
+    const { id } = req.params as { id: string };
+    const world = repo.getWorld(id);
+    if (!world) return reply.code(404).send({ error: 'World not found' });
+    const commit = repo.remixGraph.getCommit(world.commitHash);
+    if (!commit) return reply.code(404).send({ error: 'Commit not found' });
+    const ops = commit.diffBlobHash
+      ? repo.remixGraph.getBlob<DiffOp[]>(commit.diffBlobHash) ?? []
+      : [];
+    return {
+      worldId: world.id,
+      commitHash: commit.hash,
+      parentHash: commit.parentHash,
+      diffBytes: commit.diffBytes,
+      fullBytes: commit.fullBytes,
+      storageSavingsPct: commit.storageSavingsPct,
+      ops,
+    };
+  });
+
+  // Live Chat-to-Edit World (in-place commit for author; safe auto-fork for non-author -> 0 IDOR)
+  const EditWorldBodySchema = z.object({
+    instruction: z.string().min(3).max(800),
+  });
+
+  app.post('/api/worlds/:id/edit', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
+
+    const { id } = req.params as { id: string };
+    const base = repo.getWorld(id);
+    if (!base) return reply.code(404).send({ error: 'World not found' });
+
+    const parsed = EditWorldBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Invalid edit instruction', issues: parsed.error.issues });
+    }
+
+    const edited = await compileWorldEditDSL({
+      baseWorld: base.dsl,
+      instruction: parsed.data.instruction,
+      llmComplete: compilerLlmComplete,
+    });
+
+    const isOwner = base.authorId === claims.sub;
+    if (isOwner) {
+      const updated = repo.updateWorldRevision({
+        worldId: base.id,
+        dsl: edited.world,
+        authorId: claims.sub,
+        authorName: claims.name,
+        message: `Live Edit: ${parsed.data.instruction.slice(0, 80)}`,
+      });
+      const graph = repo.remixGraph.getAttributionGraph(updated.commit.hash);
+      return reply.code(200).send({
+        mode: 'in_place_revision',
+        world: updated.world,
+        commit: updated.commit,
+        appliedChanges: edited.appliedChanges,
+        validation: edited.validation,
+        attributionGraph: graph,
+        yaml: serializeVerseDSLToYaml(updated.world.dsl),
+      });
+    }
+
+    // Non-owner editing a community world automatically forks a safe Remix branch (enforcing quota)
+    const user = repo.ensureUser(claims.sub, claims.name);
+    if (user.worldsCreatedThisMonth >= user.monthlyQuota) {
+      return reply.code(402).send({
+        error: 'MONTHLY_QUOTA_EXCEEDED',
+        message: `Cần tạo nhánh Remix cho thế giới người khác nhưng đã hết hạn mức ${user.monthlyQuota} thế giới/tháng gói Free.`,
+      });
+    }
+
+    const forkDsl = JSON.parse(JSON.stringify(edited.world)) as typeof edited.world;
+    forkDsl.world.id = `${base.id.slice(0, 18)}_edit_${crypto.randomBytes(3).toString('hex')}`;
+    const forked = repo.publishWorld({
+      dsl: forkDsl,
+      authorId: claims.sub,
+      authorName: claims.name,
+      message: `Live Edit Fork: ${parsed.data.instruction.slice(0, 80)}`,
+      parentWorldId: base.id,
+    });
+    const graph = repo.remixGraph.getAttributionGraph(forked.commit.hash);
+    return reply.code(201).send({
+      mode: 'forked_revision',
+      world: forked.world,
+      commit: forked.commit,
+      appliedChanges: edited.appliedChanges,
+      validation: edited.validation,
+      attributionGraph: graph,
+      yaml: serializeVerseDSLToYaml(forked.world.dsl),
+    });
   });
 
   app.post('/api/worlds/:id/like', async (req, reply) => {
