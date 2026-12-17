@@ -1,0 +1,1 @@
+# VerseLoom Asset Worker package
