@@ -50,6 +50,9 @@ cd services/asset-worker && uv run pytest && cd ../..
 
 # 5. Khởi chạy toàn bộ 4 dịch vụ (Web :3000, API :4001, Multiplayer WS :4002, Asset Worker :4003)
 pnpm dev
+
+# Hoặc khởi chạy trọn bộ 4 container bằng Docker Compose
+docker compose up --build
 ```
 
 ### Truy cập cục bộ

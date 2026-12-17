@@ -1,0 +1,89 @@
+services:
+  asset-worker:
+    build:
+      context: ./services/asset-worker
+      dockerfile: Dockerfile
+    ports:
+      - "4003:4003"
+    environment:
+      ASSET_CACHE_DIR: /app/data/cdn_cache
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      FLUX_API_URL: ${FLUX_API_URL:-}
+      FLUX_API_KEY: ${FLUX_API_KEY:-}
+      KOKORO_TTS_URL: ${KOKORO_TTS_URL:-}
+      TRIPOSR_API_URL: ${TRIPOSR_API_URL:-}
+    volumes:
+      - verseloom_cdn:/app/data/cdn_cache
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: docker/node.Dockerfile
+      target: api-gateway
+    ports:
+      - "4001:4001"
+    environment:
+      API_PORT: 4001
+      VERSELOOM_DATA_DIR: /app/data
+      ASSET_WORKER_URL: http://asset-worker:4003
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      AUTH_SECRET: ${AUTH_SECRET:-}
+      BILLING_WEBHOOK_SECRET: ${BILLING_WEBHOOK_SECRET:-}
+      LLM_PROVIDER: ${LLM_PROVIDER:-local}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      OPENAI_BASE_URL: ${OPENAI_BASE_URL:-}
+      LLM_FAST_MODEL: ${LLM_FAST_MODEL:-}
+      LLM_FRONTIER_MODEL: ${LLM_FRONTIER_MODEL:-}
+    volumes:
+      - verseloom_data:/app/data
+    depends_on:
+      asset-worker:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  multiplayer-server:
+    build:
+      context: .
+      dockerfile: docker/node.Dockerfile
+      target: multiplayer-server
+    ports:
+      - "4002:4002"
+    environment:
+      MULTIPLAYER_PORT: 4002
+      ALLOWED_ORIGINS: ${ALLOWED_ORIGINS:-http://localhost:3000,http://127.0.0.1:3000}
+      LIVEKIT_URL: ${LIVEKIT_URL:-}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-}
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+  web-client:
+    build:
+      context: .
+      dockerfile: docker/node.Dockerfile
+      target: web-client
+      args:
+        NEXT_PUBLIC_API_URL: ${NEXT_PUBLIC_API_URL:-http://localhost:4001}
+        NEXT_PUBLIC_MULTIPLAYER_WS_URL: ${NEXT_PUBLIC_MULTIPLAYER_WS_URL:-ws://localhost:4002}
+        NEXT_PUBLIC_ASSET_URL: ${NEXT_PUBLIC_ASSET_URL:-http://localhost:4003}
+    ports:
+      - "3000:3000"
+    depends_on:
+      api-gateway:
+        condition: service_healthy
+      multiplayer-server:
+        condition: service_healthy
+    security_opt:
+      - no-new-privileges:true
+    restart: unless-stopped
+
+volumes:
+  verseloom_data:
+  verseloom_cdn:
