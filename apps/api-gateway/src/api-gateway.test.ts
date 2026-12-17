@@ -22,11 +22,14 @@ describe('VerseLoom API Gateway — Auth, Quota, SQLite Persistence & End-to-End
     return { headers: { authorization: `Bearer ${token}` }, user };
   }
 
-  it('serves health and seeded TikTok-style playable discovery feed', async () => {
+  it('serves health, security headers, and seeded TikTok-style playable discovery feed', async () => {
     const health = await app.inject({ method: 'GET', url: '/health' });
     expect(health.statusCode).toBe(200);
     expect(health.json().status).toBe('ok');
     expect(health.json().sessionPersistence).toBe('sqlite');
+    expect(health.headers['x-frame-options']).toBe('DENY');
+    expect(health.headers['content-security-policy']).toContain("frame-ancestors 'none'");
+    expect(health.headers['x-content-type-options']).toBe('nosniff');
 
     const feed = await app.inject({ method: 'GET', url: '/api/feed' });
     expect(feed.statusCode).toBe(200);

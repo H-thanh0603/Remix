@@ -149,10 +149,25 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
     return restored;
   }
 
+  app.addHook('onSend', async (_req, reply, payload) => {
+    reply.header('X-Frame-Options', 'DENY');
+    reply.header('Content-Security-Policy', "frame-ancestors 'none'");
+    reply.header('X-Content-Type-Options', 'nosniff');
+    reply.header('Referrer-Policy', 'no-referrer');
+    return payload;
+  });
+
   app.addHook('onClose', async () => {
     memoryManager.closeAll();
     repo.close();
   });
+
+  app.get('/', async () => ({
+    service: 'verseloom-api-gateway',
+    status: 'ok',
+    health: '/health',
+    feed: '/api/feed',
+  }));
 
   app.get('/health', async () => ({
     status: 'ok',
