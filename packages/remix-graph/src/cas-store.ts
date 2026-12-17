@@ -224,16 +224,20 @@ export class RemixGraphStore {
     };
   }
 
+  private static readonly COMMIT_COLS = `hash, world_id, title, parent_hash, root_hash, depth,
+    author_id, author_name, message, dsl_blob_hash, asset_manifest_hash, npc_seeds_hash,
+    diff_blob_hash, diff_bytes, full_bytes, storage_savings_pct, created_at`;
+
   getCommit(hash: string): WorldCommit | null {
-    const row = this.db.prepare('SELECT * FROM world_commits WHERE hash = ?').get(hash) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare(`SELECT ${RemixGraphStore.COMMIT_COLS} FROM world_commits WHERE hash = ?`)
+      .get(hash) as Record<string, unknown> | undefined;
     return row ? this.mapRow(row) : null;
   }
 
   getLatestCommitForWorld(worldId: string): WorldCommit | null {
     const row = this.db
-      .prepare('SELECT * FROM world_commits WHERE world_id = ? ORDER BY created_at DESC LIMIT 1')
+      .prepare(`SELECT ${RemixGraphStore.COMMIT_COLS} FROM world_commits WHERE world_id = ? ORDER BY created_at DESC LIMIT 1`)
       .get(worldId) as Record<string, unknown> | undefined;
     return row ? this.mapRow(row) : null;
   }
@@ -252,7 +256,7 @@ export class RemixGraphStore {
 
   getChildren(commitHash: string): WorldCommit[] {
     const rows = this.db
-      .prepare('SELECT * FROM world_commits WHERE parent_hash = ? ORDER BY created_at DESC')
+      .prepare(`SELECT ${RemixGraphStore.COMMIT_COLS} FROM world_commits WHERE parent_hash = ? ORDER BY created_at DESC`)
       .all(commitHash) as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapRow(r));
   }

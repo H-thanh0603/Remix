@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import Fastify, { FastifyInstance } from 'fastify';
+import Fastify, { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import cors from '@fastify/cors';
 import { z } from 'zod';
 import {
@@ -11,15 +11,22 @@ import {
 } from '@verseloom/verse-dsl';
 import { WorldMemoryManager } from '@verseloom/npc-memory';
 import {
+  createCompilerTextCompleter,
+  createGeminiAdapter,
   createOpenAICompatAdapter,
+  ModelAdapter,
   NeuroSymbolicOrchestrator,
   SymbolicWorldEngine,
 } from '@verseloom/neuro-symbolic';
+import { AuthTokenPayload, SessionAuthService } from './auth.js';
 import { GatewayRepository, WorldRecord } from './repository.js';
 
 export interface ServerOptions {
   dataDir?: string | ':memory:';
   assetWorkerUrl?: string;
+  authSecret?: string;
+  billingWebhookSecret?: string;
+  allowedOrigins?: string[];
 }
 
 function escapeXml(str: string): string {
@@ -58,28 +65,89 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
   repo: GatewayRepository;
   memoryManager: WorldMemoryManager;
   orchestrator: NeuroSymbolicOrchestrator;
+  auth: SessionAuthService;
 }> {
   const dataDir = options.dataDir ?? process.env.VERSELOOM_DATA_DIR ?? './data';
   const assetWorkerUrl = options.assetWorkerUrl ?? process.env.ASSET_WORKER_URL ?? 'http://localhost:4003';
+  const billingWebhookSecret = options.billingWebhookSecret ?? process.env.BILLING_WEBHOOK_SECRET;
+  const allowedOrigins = options.allowedOrigins ??
+    (process.env.ALLOWED_ORIGINS ?? 'http://localhost:3000,http://127.0.0.1:3000')
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+
   const app = Fastify({ logger: false });
 
-  await app.register(cors, { origin: true });
+  await app.register(cors, {
+    origin(origin, cb) {
+      if (!origin || allowedOrigins.includes(origin)) {
+        cb(null, true);
+      } else {
+        cb(new Error('Origin not allowed by CORS policy'), false);
+      }
+    },
+    credentials: true,
+  });
 
   const repo = new GatewayRepository(dataDir);
   const memoryManager = new WorldMemoryManager(dataDir);
+  const auth = new SessionAuthService(options.authSecret);
 
-  const llmAdapter =
-    process.env.OPENAI_API_KEY && process.env.LLM_PROVIDER !== 'local'
-      ? createOpenAICompatAdapter({
-          apiKey: process.env.OPENAI_API_KEY,
-          baseUrl: process.env.OPENAI_BASE_URL,
-          fastModel: process.env.LLM_FAST_MODEL,
-          frontierModel: process.env.LLM_FRONTIER_MODEL,
+  // Wire Tiered Model Router: Gemini native OR OpenAI-compatible OR $0 local Neuro-Symbolic
+  let llmAdapter: ModelAdapter | undefined;
+  let llmMode = 'local_neuro_symbolic_zero_cost';
+  if (process.env.LLM_PROVIDER !== 'local') {
+    if (process.env.GEMINI_API_KEY) {
+      llmAdapter = createGeminiAdapter({
+        apiKey: process.env.GEMINI_API_KEY,
+        fastModel: process.env.LLM_FAST_MODEL,
+        frontierModel: process.env.LLM_FRONTIER_MODEL,
+      });
+      llmMode = 'gemini_tiered';
+    } else if (process.env.OPENAI_API_KEY) {
+      llmAdapter = createOpenAICompatAdapter({
+        apiKey: process.env.OPENAI_API_KEY,
+        baseUrl: process.env.OPENAI_BASE_URL,
+        fastModel: process.env.LLM_FAST_MODEL,
+        frontierModel: process.env.LLM_FRONTIER_MODEL,
+      });
+      llmMode = 'openai_compat_tiered';
+    }
+  }
+
+  const compilerLlmComplete =
+    process.env.LLM_PROVIDER !== 'local'
+      ? createCompilerTextCompleter({
+          geminiApiKey: process.env.GEMINI_API_KEY,
+          openaiApiKey: process.env.OPENAI_API_KEY,
+          openaiBaseUrl: process.env.OPENAI_BASE_URL,
+          model: process.env.LLM_FRONTIER_MODEL,
         })
       : undefined;
 
   const orchestrator = new NeuroSymbolicOrchestrator({ adapter: llmAdapter });
   const sessions = new Map<string, SymbolicWorldEngine>();
+
+  function requireAuth(req: FastifyRequest, reply: FastifyReply): AuthTokenPayload | null {
+    const payload = auth.extractFromRequest(req);
+    if (!payload) {
+      reply.code(401).send({ error: 'Authentication required. Call POST /api/auth/session first.' });
+      return null;
+    }
+    return payload;
+  }
+
+  function getOrRestoreSession(sessionId: string): SymbolicWorldEngine | null {
+    const cached = sessions.get(sessionId);
+    if (cached) return cached;
+    const persisted = repo.loadSession(sessionId);
+    if (!persisted) return null;
+    const world = repo.getWorld(persisted.worldId);
+    if (!world) return null;
+    const restored = SymbolicWorldEngine.restore(world.dsl, persisted.snapshot);
+    sessions.set(sessionId, restored);
+    return restored;
+  }
 
   app.addHook('onClose', async () => {
     memoryManager.closeAll();
@@ -89,14 +157,42 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
   app.get('/health', async () => ({
     status: 'ok',
     service: 'verseloom-api-gateway',
-    llmMode: llmAdapter ? 'remote_tiered' : 'local_neuro_symbolic_zero_cost',
+    llmMode,
+    compilerLlmWired: Boolean(compilerLlmComplete),
+    sessionPersistence: 'sqlite',
     casStats: repo.remixGraph.getCasStats(),
   }));
 
+  // 0. Zero-Friction Signed Session Auth (prevents authorId/playerId spoofing & IDOR)
+  const AuthSessionBody = z.object({
+    displayName: z.string().trim().min(1).max(48).default('Bạn (Creator)'),
+  });
+
+  app.post('/api/auth/session', async (req, reply) => {
+    const parsed = AuthSessionBody.safeParse(req.body ?? {});
+    const displayName = parsed.success ? parsed.data.displayName : 'Bạn (Creator)';
+    const userId = `u_${crypto.randomBytes(6).toString('hex')}`;
+    const user = repo.ensureUser(userId, displayName, 'free');
+    const token = auth.signToken(user.id, user.name);
+    return reply.code(201).send({ token, user });
+  });
+
+  app.get('/api/auth/me', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
+    const user = repo.ensureUser(claims.sub, claims.name);
+    return { user };
+  });
+
   // 1. Discovery Feed (TikTok-style playable worlds)
+  const FeedQuerySchema = z.object({
+    sort: z.enum(['trending', 'newest', 'remixes']).default('trending'),
+  });
+
   app.get('/api/feed', async (req) => {
-    const query = req.query as { sort?: 'trending' | 'newest' | 'remixes' };
-    const worlds = repo.listWorlds(query.sort ?? 'trending');
+    const parsed = FeedQuerySchema.safeParse(req.query);
+    const sort = parsed.success ? parsed.data.sort : 'trending';
+    const worlds = repo.listWorlds(sort);
     return {
       items: worlds.map((w) => ({
         id: w.id,
@@ -136,7 +232,6 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
     };
   });
 
-  // Dynamic OpenGraph preview SVG
   app.get('/api/worlds/:id/og.svg', async (req, reply) => {
     const { id } = req.params as { id: string };
     const world = repo.getWorld(id);
@@ -144,22 +239,43 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
     return reply.type('image/svg+xml').send(renderOpenGraphSvg(world));
   });
 
-  // 3. Intent-to-DSL Compiler (Prompt -> Validated Playable World in <30s)
+  // 3. Intent-to-DSL Compiler (Authenticated + Monthly Quota Enforced + Wired LLM Complete)
   const CompileBodySchema = z.object({
     prompt: z.string().min(4).max(1000),
     style: ArtStyleSchema.optional(),
     genre: WorldGenreSchema.optional(),
-    authorId: z.string().default('u_guest'),
-    authorName: z.string().default('Bạn (Creator)'),
+    authorName: z.string().trim().min(1).max(48).optional(),
   });
 
   app.post('/api/worlds/compile', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
+
     const parsed = CompileBodySchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid compile payload', issues: parsed.error.issues });
     }
-    const { prompt, style, genre, authorId, authorName } = parsed.data;
-    const compiled = await compileIntentToDSL({ prompt, style, genre, authorId });
+
+    const user = repo.ensureUser(claims.sub, parsed.data.authorName || claims.name);
+    if (user.worldsCreatedThisMonth >= user.monthlyQuota) {
+      return reply.code(402).send({
+        error: 'MONTHLY_QUOTA_EXCEEDED',
+        message: `Gói Free chỉ tạo tối đa ${user.monthlyQuota} thế giới/tháng. Nâng cấp Creator Pro để tạo không giới hạn.`,
+        quota: { used: user.worldsCreatedThisMonth, limit: user.monthlyQuota, plan: user.plan },
+      });
+    }
+
+    const { prompt, style, genre } = parsed.data;
+    const authorId = user.id;
+    const authorName = parsed.data.authorName || user.name;
+
+    const compiled = await compileIntentToDSL({
+      prompt,
+      style,
+      genre,
+      authorId,
+      llmComplete: compilerLlmComplete,
+    });
 
     // Best-effort asset pipeline warm-up ("Generate Once, Play Millions")
     try {
@@ -173,7 +289,7 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
           accent_color: compiled.world.world.map.accentColor,
           npcs: compiled.world.npcs.map((n) => ({ id: n.id, name: n.name, color: n.accentColor })),
         }),
-        signal: AbortSignal.timeout(1500),
+        signal: AbortSignal.timeout(2500),
       });
       if (assetRes.ok) {
         const bundle = (await assetRes.json()) as { cover_url?: string; tileset_url?: string };
@@ -181,7 +297,7 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
         compiled.world.assetManifest.tilesetUrl = bundle.tileset_url;
       }
     } catch {
-      // Asset worker is optional during local standalone mode
+      // Asset worker optional in standalone mode
     }
 
     const published = repo.publishWorld({
@@ -201,16 +317,18 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
     });
   });
 
-  // 4. 1-Click Remix (Git-for-Worlds Fork + CAS Diff + Attribution Graph)
+  // 4. 1-Click Remix (Authenticated + Git-for-Worlds CAS Diff + Attribution Graph)
   const RemixBodySchema = z.object({
     remixPrompt: z.string().min(3).max(800),
     newTitle: z.string().max(120).optional(),
     newStyle: ArtStyleSchema.optional(),
-    authorId: z.string().default('u_guest'),
-    authorName: z.string().default('Bạn (Remixer)'),
+    authorName: z.string().trim().min(1).max(48).optional(),
   });
 
   app.post('/api/worlds/:id/remix', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
+
     const { id } = req.params as { id: string };
     const base = repo.getWorld(id);
     if (!base) return reply.code(404).send({ error: 'Base world not found' });
@@ -218,6 +336,14 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
     const parsed = RemixBodySchema.safeParse(req.body);
     if (!parsed.success) {
       return reply.code(400).send({ error: 'Invalid remix payload', issues: parsed.error.issues });
+    }
+
+    const user = repo.ensureUser(claims.sub, parsed.data.authorName || claims.name);
+    if (user.worldsCreatedThisMonth >= user.monthlyQuota) {
+      return reply.code(402).send({
+        error: 'MONTHLY_QUOTA_EXCEEDED',
+        message: `Đã hết hạn mức ${user.monthlyQuota} thế giới/tháng của gói Free.`,
+      });
     }
 
     const compiled = compileRemixDSL({
@@ -229,8 +355,8 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
 
     const published = repo.publishWorld({
       dsl: compiled.world,
-      authorId: parsed.data.authorId,
-      authorName: parsed.data.authorName,
+      authorId: user.id,
+      authorName: parsed.data.authorName || user.name,
       message: `Remix from ${base.id}: ${parsed.data.remixPrompt.slice(0, 80)}`,
       parentWorldId: base.id,
     });
@@ -263,20 +389,21 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
     return { id, likeCount };
   });
 
-  // Creator Economy Tipping with Automatic 70/10/20 Attribution Split
   const TipBodySchema = z.object({
-    tipperName: z.string().min(1).default('Fan #1'),
     amountUsd: z.number().min(0.5).max(500).default(5),
   });
 
   app.post('/api/worlds/:id/tip', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
+
     const { id } = req.params as { id: string };
     const parsed = TipBodySchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: 'Invalid tip amount' });
     try {
       const ledger = repo.recordTip({
         worldId: id,
-        tipperName: parsed.data.tipperName,
+        tipperName: claims.name,
         grossAmountUsd: parsed.data.amountUsd,
       });
       return reply.code(201).send({ ledger });
@@ -285,61 +412,90 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
     }
   });
 
-  // 5. Playable Runtime Sessions (Neuro-Symbolic World State)
+  // 5. Playable Runtime Sessions (Authenticated Ownership + SQLite Persisted)
   const CreateSessionSchema = z.object({
     worldId: z.string().min(1),
-    playerId: z.string().default('player_local'),
   });
 
   app.post('/api/sessions', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
+
     const parsed = CreateSessionSchema.safeParse(req.body);
     if (!parsed.success) return reply.code(400).send({ error: 'Invalid session payload' });
     const world = repo.getWorld(parsed.data.worldId);
     if (!world) return reply.code(404).send({ error: 'World not found' });
 
     repo.incrementPlay(world.id);
-    const sessionId = `sess_${crypto.randomBytes(6).toString('hex')}`;
-    const engine = new SymbolicWorldEngine(world.dsl, sessionId, parsed.data.playerId);
+    const sessionId = `sess_${crypto.randomBytes(8).toString('hex')}`;
+    const engine = new SymbolicWorldEngine(world.dsl, sessionId, claims.sub);
+    const snap = engine.getSnapshot();
     sessions.set(sessionId, engine);
+    repo.saveSession(snap);
 
     return reply.code(201).send({
       sessionId,
       world: world.dsl,
-      snapshot: engine.getSnapshot(),
+      snapshot: snap,
       attributionGraph: repo.remixGraph.getAttributionGraph(world.commitHash),
     });
   });
 
+  function requireOwnedSession(sessionId: string, claims: AuthTokenPayload, reply: FastifyReply): SymbolicWorldEngine | null {
+    const engine = getOrRestoreSession(sessionId);
+    if (!engine) {
+      reply.code(404).send({ error: 'Session not found' });
+      return null;
+    }
+    if (engine.getSnapshot().playerId !== claims.sub) {
+      reply.code(403).send({ error: 'Forbidden: session belongs to another player' });
+      return null;
+    }
+    return engine;
+  }
+
   app.get('/api/sessions/:sessionId', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
     const { sessionId } = req.params as { sessionId: string };
-    const engine = sessions.get(sessionId);
-    if (!engine) return reply.code(404).send({ error: 'Session not found' });
+    const engine = requireOwnedSession(sessionId, claims, reply);
+    if (!engine) return;
     return { snapshot: engine.getSnapshot(), world: engine.dsl };
   });
 
   app.post('/api/sessions/:sessionId/move', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
     const { sessionId } = req.params as { sessionId: string };
-    const engine = sessions.get(sessionId);
-    if (!engine) return reply.code(404).send({ error: 'Session not found' });
+    const engine = requireOwnedSession(sessionId, claims, reply);
+    if (!engine) return;
     const body = req.body as { dx?: number; dy?: number };
     orchestrator.recordLocalOp();
-    return engine.movePlayer(Number(body.dx ?? 0), Number(body.dy ?? 0));
+    const res = engine.movePlayer(Number(body.dx ?? 0), Number(body.dy ?? 0));
+    repo.saveSession(res.snapshot);
+    return res;
   });
 
   app.post('/api/sessions/:sessionId/interact', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
     const { sessionId } = req.params as { sessionId: string };
-    const engine = sessions.get(sessionId);
-    if (!engine) return reply.code(404).send({ error: 'Session not found' });
+    const engine = requireOwnedSession(sessionId, claims, reply);
+    if (!engine) return;
     const body = req.body as { targetId?: string };
     if (!body.targetId) return reply.code(400).send({ error: 'targetId required' });
     orchestrator.recordLocalOp();
-    return engine.interactTarget(body.targetId);
+    const res = engine.interactTarget(body.targetId);
+    repo.saveSession(res.snapshot);
+    return res;
   });
 
   app.post('/api/sessions/:sessionId/talk', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
     const { sessionId } = req.params as { sessionId: string };
-    const engine = sessions.get(sessionId);
-    if (!engine) return reply.code(404).send({ error: 'Session not found' });
+    const engine = requireOwnedSession(sessionId, claims, reply);
+    if (!engine) return;
     const body = req.body as { npcId?: string; message?: string };
     if (!body.npcId || !body.message) {
       return reply.code(400).send({ error: 'npcId and message required' });
@@ -351,22 +507,29 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
       npcId: body.npcId,
       playerMessage: body.message,
     });
+    repo.saveSession(result.snapshot);
     return result;
   });
 
   app.post('/api/sessions/:sessionId/accuse', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
     const { sessionId } = req.params as { sessionId: string };
-    const engine = sessions.get(sessionId);
-    if (!engine) return reply.code(404).send({ error: 'Session not found' });
+    const engine = requireOwnedSession(sessionId, claims, reply);
+    if (!engine) return;
     const body = req.body as { npcId?: string };
     if (!body.npcId) return reply.code(400).send({ error: 'npcId required' });
-    return engine.accuseNpc(body.npcId);
+    const res = engine.accuseNpc(body.npcId);
+    repo.saveSession(res.snapshot);
+    return res;
   });
 
   app.get('/api/sessions/:sessionId/memories/:npcId', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
     const { sessionId, npcId } = req.params as { sessionId: string; npcId: string };
-    const engine = sessions.get(sessionId);
-    if (!engine) return reply.code(404).send({ error: 'Session not found' });
+    const engine = requireOwnedSession(sessionId, claims, reply);
+    if (!engine) return;
     const snap = engine.getSnapshot();
     const memStore = memoryManager.getStore(engine.dsl.world.id);
     return {
@@ -376,19 +539,48 @@ export async function buildApiServer(options: ServerOptions = {}): Promise<{
     };
   });
 
-  // 6. Live B2C Unit Economics + Billing
-  app.get('/api/economics', async () => ({
-    economics: orchestrator.getEconomics(),
-    casStats: repo.remixGraph.getCasStats(),
-    recentTips: repo.listTips(15),
-    userProfile: repo.ensureUser('u_guest', 'Bạn (Player)'),
-  }));
+  // 6. Live B2C Unit Economics + Authenticated Billing
+  app.get('/api/economics', async (req) => {
+    const claims = auth.extractFromRequest(req);
+    const userProfile = claims
+      ? repo.ensureUser(claims.sub, claims.name)
+      : repo.ensureUser('u_guest', 'Bạn (Player)');
+    return {
+      economics: orchestrator.getEconomics(),
+      casStats: repo.remixGraph.getCasStats(),
+      recentTips: repo.listTips(15),
+      userProfile,
+    };
+  });
 
-  app.post('/api/billing/upgrade', async (req) => {
-    const body = req.body as { userId?: string; plan?: 'free' | 'creator_pro' };
-    const profile = repo.upgradeUserPlan(body.userId ?? 'u_guest', body.plan ?? 'creator_pro');
+  const UpgradeBodySchema = z.object({
+    plan: z.enum(['free', 'creator_pro']),
+    confirmDemoUpgrade: z.boolean().optional(),
+  });
+
+  app.post('/api/billing/upgrade', async (req, reply) => {
+    const claims = requireAuth(req, reply);
+    if (!claims) return;
+
+    const parsed = UpgradeBodySchema.safeParse(req.body);
+    if (!parsed.success) {
+      return reply.code(400).send({ error: 'Invalid plan payload' });
+    }
+
+    // Enforce signed billing webhook header whenever BILLING_WEBHOOK_SECRET is configured
+    if (billingWebhookSecret) {
+      const sig = req.headers['x-billing-signature'] as string | undefined;
+      const raw = JSON.stringify({ sub: claims.sub, plan: parsed.data.plan });
+      if (!auth.verifyBillingSignature(raw, sig, billingWebhookSecret)) {
+        return reply.code(403).send({ error: 'Invalid billing signature' });
+      }
+    } else if (!parsed.data.confirmDemoUpgrade) {
+      return reply.code(403).send({ error: 'Missing confirmDemoUpgrade flag in local demo billing mode' });
+    }
+
+    const profile = repo.upgradeUserPlan(claims.sub, claims.name, parsed.data.plan);
     return { profile };
   });
 
-  return { app, repo, memoryManager, orchestrator };
+  return { app, repo, memoryManager, orchestrator, auth };
 }

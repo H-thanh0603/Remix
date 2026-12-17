@@ -99,7 +99,7 @@ export const NpcSchema = z.object({
   heldItemId: z.string().optional(),
   clueId: z.string().optional(),
   trustThresholdForClue: z.number().int().min(-100).max(100).default(25),
-  voiceProfile: VoiceProfileSchema.default({}),
+  voiceProfile: VoiceProfileSchema.prefault({}),
   greeting: z.string().default('...'),
   keywords: z.array(z.string()).default([]),
 });
@@ -173,7 +173,7 @@ export const VerseWorldDSLSchema = z.object({
   items: z.array(ItemSchema).default([]),
   clues: z.array(ClueSchema).default([]),
   quests: z.array(QuestSchema).default([]),
-  assetManifest: AssetManifestSchema.default({}),
+  assetManifest: AssetManifestSchema.prefault({}),
 });
 
 export type VerseWorldDSL = z.infer<typeof VerseWorldDSLSchema>;

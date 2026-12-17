@@ -108,7 +108,7 @@ export default function DiscoveryFeedPage() {
       ledger: { splits: Array<{ recipientName: string; role: string; sharePct: number; amountUsd: number }> };
     }>(`/api/worlds/${tipTarget.id}/tip`, {
       method: 'POST',
-      body: JSON.stringify({ tipperName: 'Bạn (Player)', amountUsd: tipAmount }),
+      body: JSON.stringify({ amountUsd: tipAmount }),
     });
     const summary = res.ledger.splits
       .map((s) => `${s.recipientName} (${s.sharePct}% = $${s.amountUsd})`)

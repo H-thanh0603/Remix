@@ -63,8 +63,11 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
   const [remixPrompt, setRemixPrompt] = useState('Đổi bối cảnh sang Tàu vũ trụ năm 2150 giữ nguyên cơ chế phá án');
   const [remixBusy, setRemixBusy] = useState(false);
 
-  // Multiplayer WebSocket state
+  // Multiplayer WebSocket & Real WebRTC P2P Voice state
   const wsRef = useRef<WebSocket | null>(null);
+  const localStreamRef = useRef<MediaStream | null>(null);
+  const peersRtcRef = useRef<Map<string, RTCPeerConnection>>(new Map());
+  const remoteAudiosRef = useRef<Map<string, HTMLAudioElement>>(new Map());
   const [mpStatus, setMpStatus] = useState<'connecting' | 'connected' | 'offline'>('connecting');
   const [remotePeers, setRemotePeers] = useState<RemotePeer[]>([]);
   const [mpChat, setMpChat] = useState<Array<{ playerName: string; text: string; color: string }>>([]);
@@ -85,7 +88,7 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
         const [sess, detail] = await Promise.all([
           apiFetch<SessionCreateResponse>('/api/sessions', {
             method: 'POST',
-            body: JSON.stringify({ worldId, playerId: 'player_web_1' }),
+            body: JSON.stringify({ worldId }),
           }),
           apiFetch<{ yaml: string }>(`/api/worlds/${worldId}`),
         ]);
@@ -119,12 +122,42 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
     );
     wsRef.current = ws;
 
+    const getOrCreatePeerConn = (peerId: string) => {
+      const existing = peersRtcRef.current.get(peerId);
+      if (existing) return existing;
+      const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+      pc.onicecandidate = (ev) => {
+        if (ev.candidate && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'rtc_ice', targetId: peerId, candidate: ev.candidate }));
+        }
+      };
+      pc.ontrack = (ev) => {
+        const stream = ev.streams[0];
+        if (!stream) return;
+        let audio = remoteAudiosRef.current.get(peerId);
+        if (!audio) {
+          audio = new Audio();
+          audio.autoplay = true;
+          remoteAudiosRef.current.set(peerId, audio);
+        }
+        audio.srcObject = stream;
+        void audio.play().catch(() => {});
+      };
+      if (localStreamRef.current) {
+        for (const track of localStreamRef.current.getTracks()) {
+          pc.addTrack(track, localStreamRef.current);
+        }
+      }
+      peersRtcRef.current.set(peerId, pc);
+      return pc;
+    };
+
     let selfId = '';
     ws.onopen = () => setMpStatus('connected');
     ws.onclose = () => setMpStatus('offline');
     ws.onerror = () => setMpStatus('offline');
 
-    ws.onmessage = (ev) => {
+    ws.onmessage = async (ev) => {
       try {
         const msg = JSON.parse(ev.data) as {
           type: string;
@@ -132,6 +165,9 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
           players?: RemotePeer[];
           player?: RemotePeer;
           playerId?: string;
+          fromId?: string;
+          sdp?: RTCSessionDescriptionInit;
+          candidate?: RTCIceCandidateInit;
           x?: number;
           y?: number;
           playerName?: string;
@@ -145,6 +181,9 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
           setRemotePeers((prev) => [...prev.filter((p) => p.id !== msg.player!.id), msg.player!]);
         } else if (msg.type === 'player_left' && msg.playerId) {
           setRemotePeers((prev) => prev.filter((p) => p.id !== msg.playerId));
+          peersRtcRef.current.get(msg.playerId)?.close();
+          peersRtcRef.current.delete(msg.playerId);
+          remoteAudiosRef.current.delete(msg.playerId);
         } else if (msg.type === 'player_moved' && msg.playerId && typeof msg.x === 'number' && typeof msg.y === 'number') {
           setRemotePeers((prev) =>
             prev.map((p) => (p.id === msg.playerId ? { ...p, x: msg.x!, y: msg.y! } : p))
@@ -154,6 +193,18 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
             ...prev.slice(-30),
             { playerName: msg.playerName!, text: msg.text!, color: msg.color ?? '#38bdf8' },
           ]);
+        } else if (msg.type === 'rtc_offer' && msg.fromId && msg.sdp && typeof RTCPeerConnection !== 'undefined') {
+          const pc = getOrCreatePeerConn(msg.fromId);
+          await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+          const answer = await pc.createAnswer();
+          await pc.setLocalDescription(answer);
+          ws.send(JSON.stringify({ type: 'rtc_answer', targetId: msg.fromId, sdp: answer }));
+        } else if (msg.type === 'rtc_answer' && msg.fromId && msg.sdp) {
+          const pc = peersRtcRef.current.get(msg.fromId);
+          if (pc) await pc.setRemoteDescription(new RTCSessionDescription(msg.sdp));
+        } else if (msg.type === 'rtc_ice' && msg.fromId && msg.candidate) {
+          const pc = peersRtcRef.current.get(msg.fromId);
+          if (pc) await pc.addIceCandidate(new RTCIceCandidate(msg.candidate));
         }
       } catch {
         // ignore malformed frames
@@ -163,6 +214,10 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
     return () => {
       ws.close();
       wsRef.current = null;
+      for (const pc of peersRtcRef.current.values()) pc.close();
+      peersRtcRef.current.clear();
+      for (const track of localStreamRef.current?.getTracks() ?? []) track.stop();
+      localStreamRef.current = null;
     };
   }, [world?.world.id]);
 
@@ -827,13 +882,53 @@ export default function PlayWorldPage({ params }: { params: Promise<{ id: string
               <button
                 type="button"
                 className={`btn btn-sm ${voiceMuted ? '' : 'btn-primary'}`}
-                onClick={() => {
-                  const next = !voiceMuted;
-                  setVoiceMuted(next);
-                  wsRef.current?.send(JSON.stringify({ type: 'voice_toggle', muted: next }));
+                onClick={async () => {
+                  const nextMuted = !voiceMuted;
+                  if (!nextMuted) {
+                    try {
+                      if (!localStreamRef.current && navigator.mediaDevices?.getUserMedia) {
+                        localStreamRef.current = await navigator.mediaDevices.getUserMedia({ audio: true });
+                      }
+                      for (const track of localStreamRef.current?.getAudioTracks() ?? []) {
+                        track.enabled = true;
+                      }
+                      // Initiate WebRTC offers to all currently connected peers in the room
+                      if (typeof RTCPeerConnection !== 'undefined' && wsRef.current?.readyState === WebSocket.OPEN) {
+                        for (const peer of remotePeers) {
+                          let pc = peersRtcRef.current.get(peer.id);
+                          if (!pc) {
+                            pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
+                            pc.onicecandidate = (ev) => {
+                              if (ev.candidate && wsRef.current?.readyState === WebSocket.OPEN) {
+                                wsRef.current.send(
+                                  JSON.stringify({ type: 'rtc_ice', targetId: peer.id, candidate: ev.candidate })
+                                );
+                              }
+                            };
+                            peersRtcRef.current.set(peer.id, pc);
+                          }
+                          for (const track of localStreamRef.current?.getTracks() ?? []) {
+                            pc.addTrack(track, localStreamRef.current!);
+                          }
+                          const offer = await pc.createOffer();
+                          await pc.setLocalDescription(offer);
+                          wsRef.current.send(JSON.stringify({ type: 'rtc_offer', targetId: peer.id, sdp: offer }));
+                        }
+                      }
+                    } catch {
+                      showToast('Không thể truy cập Microphone — bật quyền mic trên trình duyệt để dùng WebRTC Voice.');
+                      return;
+                    }
+                  } else {
+                    for (const track of localStreamRef.current?.getAudioTracks() ?? []) {
+                      track.enabled = false;
+                    }
+                  }
+                  setVoiceMuted(nextMuted);
+                  wsRef.current?.send(JSON.stringify({ type: 'voice_toggle', muted: nextMuted }));
                 }}
               >
-                {voiceMuted ? '🎙 Bật Voice WebRTC' : '🔊 Đang bật Mic'}
+                {voiceMuted ? '🎙 Bật Voice WebRTC' : '🔊 Đang bật Mic (WebRTC)'}
               </button>
             </div>
             <p style={{ fontSize: '0.8rem', color: 'var(--muted)' }}>

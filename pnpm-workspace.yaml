@@ -5,3 +5,8 @@ packages:
 
 allowBuilds:
   esbuild: true
+
+overrides:
+  postcss: ">=8.5.35"
+  tinypool: ">=2.2.0"
+

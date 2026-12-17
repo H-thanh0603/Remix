@@ -7,6 +7,8 @@ export const MULTIPLAYER_WS_URL =
 export const ASSET_URL =
   process.env.NEXT_PUBLIC_ASSET_URL ?? 'http://localhost:4003';
 
+const TOKEN_STORAGE_KEY = 'verseloom_auth_token_v1';
+
 export interface FeedWorldItem {
   id: string;
   title: string;
@@ -117,15 +119,61 @@ export interface NpcDialogueReply {
   voiceProfile: { voiceId: string; pitch: number; rate: number; tone: string };
 }
 
+let inFlightAuth: Promise<string> | null = null;
+
+export async function ensureAuthToken(forceRefresh = false): Promise<string> {
+  if (typeof window !== 'undefined' && !forceRefresh) {
+    const existing = window.localStorage.getItem(TOKEN_STORAGE_KEY);
+    if (existing) return existing;
+  }
+  if (!inFlightAuth) {
+    inFlightAuth = fetch(`${API_URL}/api/auth/session`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Bạn (Player)' }),
+    })
+      .then(async (res) => {
+        if (!res.ok) throw new Error(`Auth bootstrap failed (${res.status})`);
+        const data = (await res.json()) as { token: string };
+        if (typeof window !== 'undefined') {
+          window.localStorage.setItem(TOKEN_STORAGE_KEY, data.token);
+        }
+        return data.token;
+      })
+      .finally(() => {
+        inFlightAuth = null;
+      });
+  }
+  return inFlightAuth;
+}
+
 export async function apiFetch<T>(path: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(`${API_URL}${path}`, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...(init?.headers ?? {}),
-    },
-    cache: 'no-store',
-  });
+  let token = '';
+  try {
+    token = await ensureAuthToken();
+  } catch {
+    // Public GET routes still work without a token
+  }
+
+  const doRequest = (bearer: string) =>
+    fetch(`${API_URL}${path}`, {
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...(bearer ? { Authorization: `Bearer ${bearer}` } : {}),
+        ...init?.headers,
+      },
+      cache: 'no-store',
+    });
+
+  let res = await doRequest(token);
+
+  // If server restarted with a fresh ephemeral secret, refresh guest session transparently once
+  if (res.status === 401 && path !== '/api/auth/session') {
+    const freshToken = await ensureAuthToken(true);
+    res = await doRequest(freshToken);
+  }
+
   if (!res.ok) {
     const text = await res.text();
     throw new Error(`API ${res.status}: ${text}`);

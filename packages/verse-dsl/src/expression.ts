@@ -332,7 +332,7 @@ export function evaluateCondition(expr: string, ctx: ConditionEvalContext): bool
       case 'Literal':
         return node.value;
       case 'Unary':
-        return !Boolean(evalNode(node.arg));
+        return !evalNode(node.arg);
       case 'Binary': {
         if (node.op === '&&') return Boolean(evalNode(node.left)) && Boolean(evalNode(node.right));
         if (node.op === '||') return Boolean(evalNode(node.left)) || Boolean(evalNode(node.right));

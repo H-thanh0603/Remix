@@ -12,5 +12,6 @@ data/
 __pycache__/
 *.pyc
 .pytest_cache/
+.auditkit-out/
 *.tsbuildinfo
 .DS_Store

@@ -21,13 +21,37 @@ interface ConnectedClient {
 const MAX_PLAYERS_PER_ROOM = 8;
 const PLAYER_COLORS = ['#38bdf8', '#f472b6', '#34d399', '#fbbf24', '#a78bfa', '#fb7185', '#2dd4bf', '#f97316'];
 
+function signLiveKitJwt(apiKey: string, apiSecret: string, roomName: string, identity: string): string {
+  const now = Math.floor(Date.now() / 1000);
+  const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+  const payload = Buffer.from(
+    JSON.stringify({
+      iss: apiKey,
+      sub: identity,
+      nbf: now,
+      exp: now + 3600,
+      video: { roomJoin: true, room: roomName, canPublish: true, canSubscribe: true },
+    })
+  ).toString('base64url');
+  const sig = crypto.createHmac('sha256', apiSecret).update(`${header}.${payload}`).digest('base64url');
+  return `${header}.${payload}.${sig}`;
+}
+
 export function createMultiplayerServer() {
   const rooms = new Map<string, Map<string, ConnectedClient>>();
+  const allowedOrigins = (process.env.ALLOWED_ORIGINS ?? 'http://localhost:3000,http://127.0.0.1:3000')
+    .split(',')
+    .map((s) => s.trim())
+    .filter(Boolean);
 
   const server = http.createServer((req, res) => {
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    const reqOrigin = req.headers.origin;
+    if (reqOrigin && allowedOrigins.includes(reqOrigin)) {
+      res.setHeader('Access-Control-Allow-Origin', reqOrigin);
+      res.setHeader('Vary', 'Origin');
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
-    res.setHeader('Access-Control-Allow-Headers', 'Content-Type');
+    res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
     if (req.method === 'OPTIONS') {
       res.writeHead(204);
       res.end();
@@ -60,6 +84,44 @@ export function createMultiplayerServer() {
       return;
     }
 
+    if (req.url === '/voice/token' && req.method === 'POST') {
+      let body = '';
+      req.on('data', (chunk) => {
+        body += chunk.toString();
+        if (body.length > 8192) req.destroy();
+      });
+      req.on('end', () => {
+        try {
+          const parsed = JSON.parse(body || '{}') as { roomId?: string; identity?: string };
+          const roomId = (parsed.roomId || 'lobby').slice(0, 64);
+          const identity = (parsed.identity || `player_${crypto.randomBytes(3).toString('hex')}`).slice(0, 48);
+          const lkUrl = process.env.LIVEKIT_URL;
+          const lkKey = process.env.LIVEKIT_API_KEY;
+          const lkSecret = process.env.LIVEKIT_API_SECRET;
+
+          if (lkUrl && lkKey && lkSecret) {
+            const token = signLiveKitJwt(lkKey, lkSecret, roomId, identity);
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ mode: 'livekit', url: lkUrl, roomId, identity, token }));
+          } else {
+            res.writeHead(200, { 'Content-Type': 'application/json' });
+            res.end(
+              JSON.stringify({
+                mode: 'p2p_webrtc_signaling',
+                roomId,
+                identity,
+                iceServers: [{ urls: 'stun:stun.l.google.com:19302' }],
+              })
+            );
+          }
+        } catch {
+          res.writeHead(400, { 'Content-Type': 'application/json' });
+          res.end(JSON.stringify({ error: 'Invalid JSON payload' }));
+        }
+      });
+      return;
+    }
+
     res.writeHead(404, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify({ error: 'Not found' }));
   });
@@ -80,8 +142,10 @@ export function createMultiplayerServer() {
 
   wss.on('connection', (ws, req) => {
     const url = new URL(req.url ?? '/', 'http://localhost');
-    const roomId = url.searchParams.get('worldId') || 'lobby';
-    const playerName = (url.searchParams.get('name') || `Player_${crypto.randomBytes(2).toString('hex')}`).slice(0, 24);
+    const roomId = (url.searchParams.get('worldId') || 'lobby').slice(0, 64);
+    const playerName = (url.searchParams.get('name') || `Player_${crypto.randomBytes(2).toString('hex')}`)
+      .replace(/[<>]/g, '')
+      .slice(0, 24);
     const spawnX = Number(url.searchParams.get('x') ?? 8);
     const spawnY = Number(url.searchParams.get('y') ?? 9);
 
@@ -111,7 +175,6 @@ export function createMultiplayerServer() {
     const client: ConnectedClient = { ws, player, roomId };
     room.set(playerId, client);
 
-    // Send initial room snapshot to newcomer
     ws.send(
       JSON.stringify({
         type: 'room_joined',
@@ -121,7 +184,6 @@ export function createMultiplayerServer() {
       })
     );
 
-    // Notify peers
     broadcast(roomId, { type: 'player_joined', player }, playerId);
 
     ws.on('message', (data) => {
@@ -175,7 +237,6 @@ export function createMultiplayerServer() {
             player.voiceMuted = Boolean(msg.muted);
             broadcast(roomId, { type: 'voice_state', playerId, muted: player.voiceMuted });
             break;
-          // WebRTC Peer Signaling (Voice chat for 2-8 players)
           case 'rtc_offer':
           case 'rtc_answer':
           case 'rtc_ice':

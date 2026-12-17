@@ -1,5 +1,5 @@
-from fastapi.testclient import TestClient
 from app.main import app
+from fastapi.testclient import TestClient
 
 client = TestClient(app)
 
@@ -20,7 +20,6 @@ def test_health_and_generate_once_play_millions_cache():
     data1 = first.json()
     assert data1["cover_url"].startswith("/cdn/cover_")
 
-    # Second identical call hits content-addressable CDN cache!
     second = client.post("/api/assets/generate-bundle", json=payload)
     assert second.status_code == 200
     assert second.json()["cache_hit"] is True
@@ -45,4 +44,23 @@ def test_tts_wav_synthesis_and_caching():
     assert wav.content[:4] == b"RIFF"
 
     r2 = client.post("/api/assets/tts", json=payload)
+    assert r2.json()["cache_hit"] is True
+
+
+def test_triposr_3d_glb_generation_and_caching():
+    payload = {
+        "world_id": "w_starship_2150",
+        "prompt": "Futuristic cryo chamber corridor",
+        "style": "scifi_2150",
+    }
+    r1 = client.post("/api/assets/3d", json=payload)
+    assert r1.status_code == 200
+    model_url = r1.json()["model_url"]
+    assert model_url.endswith(".glb")
+
+    glb = client.get(model_url)
+    assert glb.status_code == 200
+    assert glb.content[:4] == b"glTF"
+
+    r2 = client.post("/api/assets/3d", json=payload)
     assert r2.json()["cache_hit"] is True

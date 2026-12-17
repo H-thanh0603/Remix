@@ -55,7 +55,7 @@ export default function EconomicsPage() {
       const next = data.userProfile.plan === 'free' ? 'creator_pro' : 'free';
       await apiFetch('/api/billing/upgrade', {
         method: 'POST',
-        body: JSON.stringify({ userId: data.userProfile.id, plan: next }),
+        body: JSON.stringify({ plan: next, confirmDemoUpgrade: true }),
       });
       await load();
     } finally {

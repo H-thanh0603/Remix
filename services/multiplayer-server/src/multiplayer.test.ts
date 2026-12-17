@@ -45,4 +45,16 @@ describe('Multiplayer Room Server (2-8 Players + WebRTC Signaling)', async () =>
     p1.close();
     p2.close();
   });
+
+  it('issues P2P WebRTC or LiveKit voice token via POST /voice/token', async () => {
+    const res = await fetch(`http://127.0.0.1:${addr.port}/voice/token`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ roomId: 'w_dalat_cafe_1990', identity: 'player_1' }),
+    });
+    expect(res.status).toBe(200);
+    const data = (await res.json()) as { mode: string; roomId: string };
+    expect(data.roomId).toBe('w_dalat_cafe_1990');
+    expect(['p2p_webrtc_signaling', 'livekit']).toContain(data.mode);
+  });
 });

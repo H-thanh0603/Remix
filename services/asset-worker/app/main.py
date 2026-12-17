@@ -1,12 +1,13 @@
 import hashlib
 import io
+import json
 import math
 import os
 import struct
 import wave
 from pathlib import Path
-from typing import Optional
 
+import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
@@ -15,22 +16,29 @@ from pydantic import BaseModel, Field
 CACHE_DIR = Path(os.environ.get("ASSET_CACHE_DIR", "./data/cdn_cache")).resolve()
 CACHE_DIR.mkdir(parents=True, exist_ok=True)
 
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get("ALLOWED_ORIGINS", "http://localhost:3000,http://127.0.0.1:3000").split(",")
+    if o.strip()
+]
+
 app = FastAPI(
     title="VerseLoom Asset & Media Pipeline",
-    version="0.1.0",
-    description="Generate Once, Play Millions — Content-addressable SVG/Tileset/Sprite/TTS/GLB asset worker",
+    version="0.2.0",
+    description="Generate Once, Play Millions — Content-addressable Flux/SVG, Kokoro/WAV, TripoSR/GLB asset worker",
 )
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
 
 STATS = {
     "generated_assets": 0,
     "cdn_cache_hits": 0,
+    "remote_provider_calls": 0,
 }
 
 STYLE_THEMES = {
@@ -53,7 +61,7 @@ class BundleRequest(BaseModel):
     world_id: str
     title: str
     style: str = "retro_dalat_1990"
-    accent_color: Optional[str] = None
+    accent_color: str | None = None
     npcs: list[NpcSpriteSpec] = Field(default_factory=list)
 
 
@@ -62,6 +70,12 @@ class TtsRequest(BaseModel):
     voice_id: str = "kokoro_vn_neutral"
     pitch: float = 1.0
     rate: float = 1.0
+
+
+class Mesh3dRequest(BaseModel):
+    world_id: str
+    prompt: str
+    style: str = "scifi_2150"
 
 
 def _hash_key(*parts: str) -> str:
@@ -77,7 +91,7 @@ def _escape_xml(s: str) -> str:
     )
 
 
-def _generate_cover_svg(title: str, style: str, accent_override: Optional[str], npcs: list[NpcSpriteSpec]) -> str:
+def _generate_cover_svg(title: str, style: str, accent_override: str | None, npcs: list[NpcSpriteSpec]) -> str:
     bg, floor, default_accent, label = STYLE_THEMES.get(style, STYLE_THEMES["retro_dalat_1990"])
     accent = accent_override or default_accent
     npc_dots = "".join(
@@ -108,7 +122,7 @@ def _generate_cover_svg(title: str, style: str, accent_override: Optional[str], 
 </svg>"""
 
 
-def _generate_tileset_svg(style: str, accent_override: Optional[str]) -> str:
+def _generate_tileset_svg(style: str, accent_override: str | None) -> str:
     bg, floor, default_accent, _ = STYLE_THEMES.get(style, STYLE_THEMES["retro_dalat_1990"])
     accent = accent_override or default_accent
     return f"""<svg xmlns="http://www.w3.org/2000/svg" width="256" height="64" viewBox="0 0 256 64">
@@ -122,10 +136,6 @@ def _generate_tileset_svg(style: str, accent_override: Optional[str]) -> str:
 
 
 def _synthesize_procedural_wav(text: str, pitch: float = 1.0, rate: float = 1.0) -> bytes:
-    """
-    Synthesizes a lightweight expressive vocal-cadence WAV tone sequence matching NPC voiceProfile
-    when no external Kokoro TTS GPU endpoint is configured.
-    """
     sample_rate = 16000
     syllables = max(3, min(14, len(text.split())))
     syllable_dur = max(0.06, min(0.16, 0.105 / max(0.5, rate)))
@@ -153,6 +163,85 @@ def _synthesize_procedural_wav(text: str, pitch: float = 1.0, rate: float = 1.0)
     return buf.getvalue()
 
 
+def _build_minimal_valid_glb(prompt: str, style: str) -> bytes:
+    """
+    Constructs a valid minimal glTF 2.0 binary (.glb) placeholder mesh header
+    when TripoSR GPU endpoint is not configured.
+    """
+    gltf = {
+        "asset": {"version": "2.0", "generator": "VerseLoom-AssetWorker-TripoSR-Fallback"},
+        "extras": {"prompt": prompt[:120], "style": style},
+        "scene": 0,
+        "scenes": [{"nodes": [0]}],
+        "nodes": [{"name": "VerseLoomSceneRoot"}],
+    }
+    json_bytes = json.dumps(gltf, separators=(",", ":")).encode("utf-8")
+    pad = (4 - (len(json_bytes) % 4)) % 4
+    json_bytes += b" " * pad
+    total_len = 12 + 8 + len(json_bytes)
+    header = struct.pack("<4sII", b"glTF", 2, total_len)
+    chunk = struct.pack("<II", len(json_bytes), 0x4E4F534A) + json_bytes
+    return header + chunk
+
+
+def _try_remote_flux_image(title: str, style: str) -> bytes | None:
+    flux_url = os.environ.get("FLUX_API_URL")
+    if not flux_url:
+        return None
+    headers = {"Content-Type": "application/json"}
+    if api_key := os.environ.get("FLUX_API_KEY"):
+        headers["Authorization"] = f"Bearer {api_key}"
+    try:
+        resp = httpx.post(
+            flux_url,
+            headers=headers,
+            json={"prompt": f"{title}, {style}, top-down 2D game art", "width": 800, "height": 450},
+            timeout=15.0,
+        )
+        if resp.status_code == 200 and resp.content:
+            STATS["remote_provider_calls"] += 1
+            return resp.content
+    except httpx.HTTPError:
+        return None
+    return None
+
+
+def _try_remote_kokoro_tts(req: TtsRequest) -> bytes | None:
+    kokoro_url = os.environ.get("KOKORO_TTS_URL")
+    if not kokoro_url:
+        return None
+    try:
+        resp = httpx.post(
+            kokoro_url,
+            json={"text": req.text, "voice": req.voice_id, "speed": req.rate},
+            timeout=10.0,
+        )
+        if resp.status_code == 200 and resp.content[:4] == b"RIFF":
+            STATS["remote_provider_calls"] += 1
+            return resp.content
+    except httpx.HTTPError:
+        return None
+    return None
+
+
+def _try_remote_triposr(req: Mesh3dRequest) -> bytes | None:
+    tripo_url = os.environ.get("TRIPOSR_API_URL")
+    if not tripo_url:
+        return None
+    try:
+        resp = httpx.post(
+            tripo_url,
+            json={"prompt": req.prompt, "style": req.style, "format": "glb"},
+            timeout=30.0,
+        )
+        if resp.status_code == 200 and resp.content[:4] == b"glTF":
+            STATS["remote_provider_calls"] += 1
+            return resp.content
+    except httpx.HTTPError:
+        return None
+    return None
+
+
 @app.get("/health")
 def health():
     return {
@@ -161,7 +250,7 @@ def health():
         "providers": {
             "image": "flux_remote" if os.environ.get("FLUX_API_URL") else "procedural_svg_zero_cost",
             "tts": "kokoro_remote" if os.environ.get("KOKORO_TTS_URL") else "procedural_wav_synth",
-            "mesh_3d": "triposr_remote" if os.environ.get("TRIPOSR_API_URL") else "stub_ready",
+            "mesh_3d": "triposr_remote" if os.environ.get("TRIPOSR_API_URL") else "procedural_glb_fallback",
         },
         "cache_stats": STATS,
     }
@@ -170,17 +259,28 @@ def health():
 @app.post("/api/assets/generate-bundle")
 def generate_bundle(req: BundleRequest):
     key = _hash_key(req.world_id, req.title, req.style, req.accent_color or "", str(len(req.npcs)))
-    cover_file = CACHE_DIR / f"cover_{key}.svg"
+    png_cover = CACHE_DIR / f"cover_{key}.png"
+    svg_cover = CACHE_DIR / f"cover_{key}.svg"
     tileset_file = CACHE_DIR / f"tileset_{key}.svg"
 
-    cache_hit = cover_file.exists() and tileset_file.exists()
+    existing_cover = png_cover if png_cover.exists() else (svg_cover if svg_cover.exists() else None)
+    cache_hit = existing_cover is not None and tileset_file.exists()
+
     if cache_hit:
         STATS["cdn_cache_hits"] += 1
+        cover_file = existing_cover
     else:
-        cover_file.write_text(
-            _generate_cover_svg(req.title, req.style, req.accent_color, req.npcs),
-            encoding="utf-8",
-        )
+        remote_img = _try_remote_flux_image(req.title, req.style)
+        if remote_img:
+            png_cover.write_bytes(remote_img)
+            cover_file = png_cover
+        else:
+            svg_cover.write_text(
+                _generate_cover_svg(req.title, req.style, req.accent_color, req.npcs),
+                encoding="utf-8",
+            )
+            cover_file = svg_cover
+
         tileset_file.write_text(
             _generate_tileset_svg(req.style, req.accent_color),
             encoding="utf-8",
@@ -205,7 +305,8 @@ def synthesize_tts(req: TtsRequest):
     if cache_hit:
         STATS["cdn_cache_hits"] += 1
     else:
-        wav_bytes = _synthesize_procedural_wav(req.text, req.pitch, req.rate)
+        remote_wav = _try_remote_kokoro_tts(req)
+        wav_bytes = remote_wav if remote_wav else _synthesize_procedural_wav(req.text, req.pitch, req.rate)
         wav_file.write_bytes(wav_bytes)
         STATS["generated_assets"] += 1
 
@@ -217,15 +318,40 @@ def synthesize_tts(req: TtsRequest):
     }
 
 
+@app.post("/api/assets/3d")
+def generate_3d_mesh(req: Mesh3dRequest):
+    key = _hash_key("glb", req.world_id, req.style, req.prompt[:200])
+    glb_file = CACHE_DIR / f"mesh_{key}.glb"
+    cache_hit = glb_file.exists()
+    if cache_hit:
+        STATS["cdn_cache_hits"] += 1
+    else:
+        remote_glb = _try_remote_triposr(req)
+        glb_bytes = remote_glb if remote_glb else _build_minimal_valid_glb(req.prompt, req.style)
+        glb_file.write_bytes(glb_bytes)
+        STATS["generated_assets"] += 1
+
+    return {
+        "cache_key": key,
+        "cache_hit": cache_hit,
+        "model_url": f"/cdn/{glb_file.name}",
+        "format": "glb",
+    }
+
+
 @app.get("/cdn/{filename}")
 def serve_cdn_asset(filename: str):
-    if "/" in filename or ".." in filename:
+    if "/" in filename or ".." in filename or "\\" in filename:
         raise HTTPException(status_code=400, detail="Invalid filename")
     path = CACHE_DIR / filename
     if not path.exists():
         raise HTTPException(status_code=404, detail="Asset not found")
     if filename.endswith(".svg"):
         return Response(content=path.read_text(encoding="utf-8"), media_type="image/svg+xml")
+    if filename.endswith(".png"):
+        return FileResponse(path, media_type="image/png")
     if filename.endswith(".wav"):
         return FileResponse(path, media_type="audio/wav")
+    if filename.endswith(".glb"):
+        return FileResponse(path, media_type="model/gltf-binary")
     return FileResponse(path)

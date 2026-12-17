@@ -189,7 +189,14 @@ export default function CreateWorldPage() {
           </div>
 
           {error && (
-            <div style={{ color: 'var(--danger)', fontSize: '0.86rem' }}>Lỗi biên dịch: {error}</div>
+            <div style={{ color: 'var(--danger)', fontSize: '0.86rem' }}>
+              Lỗi biên dịch: {error}{' '}
+              {error.includes('402') && (
+                <Link href="/economics" style={{ textDecoration: 'underline', color: 'var(--gold)' }}>
+                  → Nâng cấp Creator Pro ngay
+                </Link>
+              )}
+            </div>
           )}
 
           <button type="submit" className="btn btn-primary" disabled={busy}>

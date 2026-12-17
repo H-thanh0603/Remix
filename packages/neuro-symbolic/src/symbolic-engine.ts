@@ -180,6 +180,19 @@ export class SymbolicWorldEngine {
   }
 
   /**
+   * Rehydrates a SymbolicWorldEngine from a SQLite-persisted WorldSnapshot.
+   */
+  static restore(dsl: VerseWorldDSL, snapshot: WorldSnapshot): SymbolicWorldEngine {
+    const engine = new SymbolicWorldEngine(dsl, snapshot.sessionId, snapshot.playerId);
+    engine.state = JSON.parse(JSON.stringify(snapshot)) as WorldSnapshot;
+    engine.flags.clear();
+    for (const f of snapshot.flags ?? []) engine.flags.add(f);
+    engine.firedOnce.clear();
+    for (const r of snapshot.firedRules ?? []) engine.firedOnce.add(r);
+    return engine;
+  }
+
+  /**
    * Compact symbolic state fingerprint used as part of Semantic Cache key.
    */
   getStateFingerprint(npcId?: string): string {

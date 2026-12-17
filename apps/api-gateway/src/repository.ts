@@ -8,6 +8,7 @@ import {
   STARSHIP_2150_REMIX_PRESET,
   VerseWorldDSL,
 } from '@verseloom/verse-dsl';
+import type { WorldSnapshot } from '@verseloom/neuro-symbolic';
 import { RemixGraphStore, RevenueSplitShare, WorldCommit } from '@verseloom/remix-graph';
 
 export interface WorldRecord {
@@ -47,6 +48,21 @@ export interface UserProfile {
   monthlyQuota: number;
   totalEarnedUsd: number;
 }
+
+export interface PersistedSessionRecord {
+  sessionId: string;
+  worldId: string;
+  playerId: string;
+  snapshot: WorldSnapshot;
+  updatedAt: number;
+}
+
+const WORLD_COLUMNS = `id, title, subtitle, description, style, genre,
+  author_id, author_name, commit_hash, parent_world_id,
+  play_count, like_count, remix_count, tags_json, dsl_json, created_at`;
+
+const USER_COLUMNS = 'id, name, plan, worlds_created_month, total_earned_usd';
+const TIP_COLUMNS = 'id, world_id, commit_hash, tipper_name, gross_amount_usd, splits_json, created_at';
 
 export class GatewayRepository {
   private readonly db: DatabaseSync;
@@ -103,6 +119,14 @@ export class GatewayRepository {
         splits_json TEXT NOT NULL,
         created_at INTEGER NOT NULL
       );
+      CREATE TABLE IF NOT EXISTS game_sessions (
+        session_id TEXT PRIMARY KEY,
+        world_id TEXT NOT NULL,
+        player_id TEXT NOT NULL,
+        snapshot_json TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_sessions_player ON game_sessions(player_id);
     `);
   }
 
@@ -115,7 +139,6 @@ export class GatewayRepository {
     this.ensureUser('u_space_remixer', 'Linh Orbit', 'free');
     this.ensureUser('u_guest', 'Bạn (Player)', 'free');
 
-    // Seed 1: Dalat 1990 Haunted Cafe
     const dalatCommit = this.remixGraph.commitWorld({
       dsl: DALAT_CAFE_1990_PRESET,
       authorId: 'u_creator_vn',
@@ -133,7 +156,6 @@ export class GatewayRepository {
       remixCount: 1,
     });
 
-    // Seed 2: Cyber Heist 01
     const cyberCommit = this.remixGraph.commitWorld({
       dsl: CYBER_HEIST_01_PRESET,
       authorId: 'u_cyber_dev',
@@ -151,7 +173,6 @@ export class GatewayRepository {
       remixCount: 0,
     });
 
-    // Seed 3: Starship 2150 — Official Remix child of Dalat 1990!
     const starshipCommit = this.remixGraph.commitWorld({
       dsl: STARSHIP_2150_REMIX_PRESET,
       authorId: 'u_space_remixer',
@@ -172,7 +193,9 @@ export class GatewayRepository {
   }
 
   ensureUser(id: string, name: string, plan: 'free' | 'creator_pro' = 'free'): UserProfile {
-    const existing = this.db.prepare('SELECT * FROM users WHERE id = ?').get(id) as
+    const existing = this.db
+      .prepare(`SELECT ${USER_COLUMNS} FROM users WHERE id = ?`)
+      .get(id) as
       | { id: string; name: string; plan: 'free' | 'creator_pro'; worlds_created_month: number; total_earned_usd: number }
       | undefined;
     if (existing) {
@@ -198,10 +221,10 @@ export class GatewayRepository {
     };
   }
 
-  upgradeUserPlan(id: string, plan: 'free' | 'creator_pro'): UserProfile {
-    this.ensureUser(id, 'Bạn (Player)', plan);
+  upgradeUserPlan(id: string, name: string, plan: 'free' | 'creator_pro'): UserProfile {
+    this.ensureUser(id, name, plan);
     this.db.prepare('UPDATE users SET plan = ? WHERE id = ?').run(plan, id);
-    return this.ensureUser(id, 'Bạn (Player)', plan);
+    return this.ensureUser(id, name, plan);
   }
 
   private insertWorldRecord(params: {
@@ -308,22 +331,20 @@ export class GatewayRepository {
   }
 
   listWorlds(sort: 'trending' | 'newest' | 'remixes' = 'trending'): WorldRecord[] {
-    const orderBy =
+    const query =
       sort === 'newest'
-        ? 'created_at DESC'
+        ? `SELECT ${WORLD_COLUMNS} FROM worlds ORDER BY created_at DESC`
         : sort === 'remixes'
-        ? 'remix_count DESC, play_count DESC'
-        : '(play_count + like_count * 4 + remix_count * 50) DESC';
-    const rows = this.db.prepare(`SELECT * FROM worlds ORDER BY ${orderBy}`).all() as Array<
-      Record<string, unknown>
-    >;
+        ? `SELECT ${WORLD_COLUMNS} FROM worlds ORDER BY remix_count DESC, play_count DESC`
+        : `SELECT ${WORLD_COLUMNS} FROM worlds ORDER BY (play_count + like_count * 4 + remix_count * 50) DESC`;
+    const rows = this.db.prepare(query).all() as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapWorldRow(r));
   }
 
   getWorld(id: string): WorldRecord | null {
-    const row = this.db.prepare('SELECT * FROM worlds WHERE id = ?').get(id) as
-      | Record<string, unknown>
-      | undefined;
+    const row = this.db
+      .prepare(`SELECT ${WORLD_COLUMNS} FROM worlds WHERE id = ?`)
+      .get(id) as Record<string, unknown> | undefined;
     return row ? this.mapWorldRow(row) : null;
   }
 
@@ -337,6 +358,32 @@ export class GatewayRepository {
       | { like_count: number }
       | undefined;
     return row?.like_count ?? 0;
+  }
+
+  saveSession(snapshot: WorldSnapshot): void {
+    this.db
+      .prepare(
+        `INSERT INTO game_sessions (session_id, world_id, player_id, snapshot_json, updated_at)
+         VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO UPDATE SET snapshot_json = excluded.snapshot_json, updated_at = excluded.updated_at`
+      )
+      .run(snapshot.sessionId, snapshot.worldId, snapshot.playerId, JSON.stringify(snapshot), Date.now());
+  }
+
+  loadSession(sessionId: string): PersistedSessionRecord | null {
+    const row = this.db
+      .prepare('SELECT session_id, world_id, player_id, snapshot_json, updated_at FROM game_sessions WHERE session_id = ?')
+      .get(sessionId) as
+      | { session_id: string; world_id: string; player_id: string; snapshot_json: string; updated_at: number }
+      | undefined;
+    if (!row) return null;
+    return {
+      sessionId: row.session_id,
+      worldId: row.world_id,
+      playerId: row.player_id,
+      snapshot: JSON.parse(row.snapshot_json) as WorldSnapshot,
+      updatedAt: row.updated_at,
+    };
   }
 
   recordTip(params: { worldId: string; tipperName: string; grossAmountUsd: number }): TipLedgerEntry {
@@ -380,7 +427,7 @@ export class GatewayRepository {
 
   listTips(limit = 20): TipLedgerEntry[] {
     const rows = this.db
-      .prepare('SELECT * FROM tip_ledger ORDER BY created_at DESC LIMIT ?')
+      .prepare(`SELECT ${TIP_COLUMNS} FROM tip_ledger ORDER BY created_at DESC LIMIT ?`)
       .all(limit) as Array<Record<string, unknown>>;
     return rows.map((r) => ({
       id: String(r.id),

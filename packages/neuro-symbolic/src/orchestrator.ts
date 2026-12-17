@@ -94,7 +94,6 @@ export class NeuroSymbolicOrchestrator {
   getEconomics(): UnitEconomicsMetrics {
     const totalDialogue =
       this.metrics.semanticCacheHits + this.metrics.fastTierCalls + this.metrics.frontierTierCalls;
-    const totalAll = this.metrics.localZeroCostOps + totalDialogue;
     const naiveAllFrontierCost = Math.max(0.000001, totalDialogue * COST_USD.frontier_llm);
     const savings =
       totalDialogue === 0
@@ -461,4 +460,116 @@ export function createOpenAICompatAdapter(config: {
       };
     },
   };
+}
+
+/**
+ * Native Google Gemini REST API Adapter (supports Tiered Model Routing:
+ * Gemini Flash-Lite for routine NPC chat, Gemini Pro for pivotal plot turns).
+ */
+export function createGeminiAdapter(config: {
+  apiKey: string;
+  fastModel?: string;
+  frontierModel?: string;
+}): ModelAdapter {
+  const fastModel = config.fastModel ?? 'gemini-2.0-flash-lite';
+  const frontierModel = config.frontierModel ?? 'gemini-2.5-pro';
+
+  return {
+    async completeStructured({ tier, systemPrompt, userPrompt }) {
+      const model = tier === 'frontier' ? frontierModel : fastModel;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(config.apiKey)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: {
+            temperature: 0.5,
+            responseMimeType: 'application/json',
+          },
+        }),
+      });
+      if (!res.ok) {
+        throw new Error(`Gemini HTTP ${res.status}: ${await res.text()}`);
+      }
+      const json = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      const text = json.candidates?.[0]?.content?.parts?.[0]?.text ?? '{}';
+      const parsed = JSON.parse(text) as {
+        replyText?: string;
+        emotion?: string;
+        proposals?: ProposedMutation[];
+      };
+      return {
+        replyText: parsed.replyText || '...',
+        emotion: parsed.emotion || 'neutral',
+        proposals: Array.isArray(parsed.proposals) ? parsed.proposals : [],
+      };
+    },
+  };
+}
+
+/**
+ * Text completer wired into Intent-to-DSL Compiler for OpenAI-compatible or Gemini providers.
+ */
+export function createCompilerTextCompleter(config: {
+  openaiApiKey?: string;
+  openaiBaseUrl?: string;
+  geminiApiKey?: string;
+  model?: string;
+}): ((systemPrompt: string, userPrompt: string) => Promise<string>) | undefined {
+  if (config.geminiApiKey) {
+    const model = config.model ?? 'gemini-2.5-pro';
+    const apiKey = config.geminiApiKey;
+    return async (systemPrompt, userPrompt) => {
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(model)}:generateContent?key=${encodeURIComponent(apiKey)}`;
+      const res = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: systemPrompt }] },
+          contents: [{ role: 'user', parts: [{ text: userPrompt }] }],
+          generationConfig: { temperature: 0.3, responseMimeType: 'application/json' },
+        }),
+      });
+      if (!res.ok) throw new Error(`Gemini Compiler HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+      };
+      return json.candidates?.[0]?.content?.parts?.[0]?.text ?? '';
+    };
+  }
+
+  if (config.openaiApiKey) {
+    const baseUrl = (config.openaiBaseUrl ?? 'https://api.openai.com/v1').replace(/\/$/, '');
+    const model = config.model ?? 'gpt-4o-mini';
+    const apiKey = config.openaiApiKey;
+    return async (systemPrompt, userPrompt) => {
+      const res = await fetch(`${baseUrl}/chat/completions`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${apiKey}`,
+        },
+        body: JSON.stringify({
+          model,
+          response_format: { type: 'json_object' },
+          temperature: 0.3,
+          messages: [
+            { role: 'system', content: systemPrompt },
+            { role: 'user', content: userPrompt },
+          ],
+        }),
+      });
+      if (!res.ok) throw new Error(`OpenAI Compiler HTTP ${res.status}`);
+      const json = (await res.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      return json.choices?.[0]?.message?.content ?? '';
+    };
+  }
+
+  return undefined;
 }
